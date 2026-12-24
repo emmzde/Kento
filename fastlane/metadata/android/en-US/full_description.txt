@@ -1,0 +1,17 @@
+Kento is a native Android chat client. Connect to a server you run, such as Ollama, or enter a key from a provider you use. There is no Kento account. Kento sends requests directly to the services you choose.
+
+Ask the same question in several ways without losing the first answer. Edit a message, try a different model and return to the original branch later. Keep related conversations together with folders and tags, or start a temporary chat that stays out of your history and backups.
+
+• Read streaming answers with tables, code and math.
+• Attach photos, documents and audio, or share them from another app.
+• Check sources under an answer and inspect search activity.
+• Dictate a message, have an answer read aloud or open voice mode.
+• Choose different models for chat, background work, speech and images.
+• See reported charges separately from estimates and set spending limits.
+• Lock Kento with Android authentication and review what each service receives.
+
+Chats, attachments and saved memories live on the device. Export a password-protected backup to transfer them. Kento excludes configured API keys but copies attached files as they are. Anyone with a plain ZIP can read it.
+
+Cloud services may charge for requests. The data sent, features available and prices depend on the connections and models you select. Local speech recognition and read-aloud may need a language or model download. Kento does not bundle a chat model.
+
+Requires Android 8.0 or newer on an ARM device. The interface is available in English and Russian.

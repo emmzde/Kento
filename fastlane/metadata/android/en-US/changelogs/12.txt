@@ -1,0 +1,4 @@
+- Use multiple connections and assign models by task.
+- Branch conversations, group chats and keep temporary chats out of backups.
+- Review spending and sources. Read answers aloud or open voice mode.
+- Move history with a password-protected backup.
