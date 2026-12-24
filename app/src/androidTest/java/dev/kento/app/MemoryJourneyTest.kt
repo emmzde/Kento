@@ -207,6 +207,8 @@ class MemoryJourneyTest {
         // Chats left by earlier suites raced this one: a run over them could move our cursor before our reply
         // was registered. The QA database is the test's own, so it starts from these two chats only.
         app.db.history().first().forEach { app.db.delete(it.id) }
+        // A forgotten fact leaves a mark so that it is not learned again; an earlier run forgot the one used here.
+        app.database.openHelper.writableDatabase.execSQL("DELETE FROM memory_entries")
         MockWebServer().use { server ->
             // The worker talks to Refuseless only; the address is the app's, not a setting, so it is pointed here.
             app.apiBase = server.url("/v1").toString()

@@ -101,7 +101,7 @@ class ChatBranchJourneyTest {
         ui.onNodeWithText("Original question").performClick()
         action("Изменить сообщение").performClick()
         action("Сообщение").performTextReplacement("Edited question")
-        action("Отправить").performClick()
+        action("Отправить").tapAtRest()
         waitText("Edited answer")
         idle()
         val body = checkNotNull(server.takeRequest(2, TimeUnit.SECONDS)).body.readUtf8()
@@ -169,7 +169,7 @@ class ChatBranchJourneyTest {
         waitText("Reply from test-green")
         shot("03-branches")
         action("Сообщение").performTextInput("Keep going")
-        action("Отправить").performClick()
+        action("Отправить").tapAtRest()
         waitText("Reply from test-main")
         idle()
         val continued = payloads.getValue("test-main")
@@ -245,7 +245,7 @@ class ChatBranchJourneyTest {
         assertTrue(all.none { it.state == "active" })
         assertTrue(server.requestCount <= stored)
         if (draft == 1) {
-            action("Отправить").performClick()
+            action("Отправить").tapAtRest()
             waitText("If the request was committed")
             idle()
             assertEquals(1, server.requestCount)
@@ -282,7 +282,7 @@ class ChatBranchJourneyTest {
         assertTrue(all.takeLast(2).all { it.state == "stopped" })
         assertEquals("Keep this draft", vm.input.value)
         assertEquals("test-main", vm.settings.value?.model)
-        action("Отправить").performClick()
+        action("Отправить").tapAtRest()
         waitText("Next successful reply")
         idle()
         assertEquals(3, server.requestCount)
@@ -409,7 +409,7 @@ class ChatBranchJourneyTest {
         ui.waitUntil(10_000) { vm.settings.value?.let { it.id == "test-profile" && it.model == "test-green" } == true }
         server.enqueue(RefuselessSse.answer("Overridden"))
         action("Сообщение").performTextReplacement("Same role, different model")
-        action("Отправить").performClick()
+        action("Отправить").tapAtRest()
         waitText("Overridden")
         idle()
         val payload = checkNotNull(server.takeRequest(2, TimeUnit.SECONDS)).body.readUtf8()
@@ -434,7 +434,7 @@ class ChatBranchJourneyTest {
             fun payload(answer: String): String {
                 server.enqueue(RefuselessSse.answer(answer))
                 action("Сообщение").performTextReplacement("Read my notes")
-                action("Отправить").performClick()
+                action("Отправить").tapAtRest()
                 waitText(answer)
                 idle()
                 return checkNotNull(server.takeRequest(2, TimeUnit.SECONDS)).body.readUtf8()
@@ -458,7 +458,7 @@ class ChatBranchJourneyTest {
             ui.waitUntil(5_000) { vm.conversation.value?.memoryMode == "off" }
             server.enqueue(RefuselessSse.answer("No memory"))
             action("Сообщение").performTextInput("What do you remember?")
-            action("Отправить").performClick()
+            action("Отправить").tapAtRest()
             waitText("No memory")
             idle()
             val payload = checkNotNull(server.takeRequest(2, TimeUnit.SECONDS)).body.readUtf8()
@@ -486,7 +486,7 @@ class ChatBranchJourneyTest {
         waitText("Временный чат")
         server.enqueue(RefuselessSse.answer("Private answer", prompt = 120))
         action("Сообщение").performTextReplacement("SessionOnlyMarker")
-        action("Отправить").performClick()
+        action("Отправить").tapAtRest()
         waitText("Private answer")
         idle()
         val body = checkNotNull(server.takeRequest(2, TimeUnit.SECONDS)).body.readUtf8()
@@ -618,7 +618,7 @@ class ChatBranchJourneyTest {
         ui.waitUntil(5_000) { vm.book.value?.limits == limit }
         server.enqueue(RefuselessSse.answer("Approved once", prompt = 400))
         action("Сообщение").performTextInput("One")
-        action("Отправить").performClick()
+        action("Отправить").tapAtRest()
         waitText("Отправить всё равно")
         assertEquals(0, server.requestCount)
         ui.onNodeWithText("Отправить всё равно").performClick()
@@ -626,7 +626,7 @@ class ChatBranchJourneyTest {
         idle()
         assertEquals(1, server.requestCount)
         action("Сообщение").performTextInput("Two")
-        action("Отправить").performClick()
+        action("Отправить").tapAtRest()
         waitText("Отправить всё равно")
         assertEquals(1, server.requestCount)
         ui.onNodeWithText("Отмена").performClick()
@@ -635,7 +635,7 @@ class ChatBranchJourneyTest {
         ui.waitUntil(5_000) { vm.book.value?.limits?.strict == true }
         val count = vm.page.value.rows.size
         action("Сообщение").performTextInput("Three")
-        action("Отправить").performClick()
+        action("Отправить").tapAtRest()
         ui.waitUntil(10_000L) { vm.page.value.rows.size > count && vm.page.value.rows.first().state == "failed" }
         idle()
         ui.onNodeWithText("Отправить всё равно").assertDoesNotExist()

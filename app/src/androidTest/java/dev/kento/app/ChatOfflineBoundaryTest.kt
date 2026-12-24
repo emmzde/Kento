@@ -68,7 +68,7 @@ class ChatOfflineBoundaryTest {
                 ui.waitUntil(15_000) { vm.settings.value?.model == model && vm.page.value.id == chat }
                 val draft = "Save this draft offline"
                 ui.onNodeWithContentDescription("Сообщение").performClick().performTextInput(draft)
-                ui.onNodeWithContentDescription("Отправить").performClick()
+                ui.onNodeWithContentDescription("Отправить").tapAtRest()
                 ui.waitUntil(5_000) { ui.onAllNodesWithText("Нет сети").fetchSemanticsNodes().isNotEmpty() }
                 assertEquals(draft, vm.input.value)
                 assertFalse(vm.sending.value)

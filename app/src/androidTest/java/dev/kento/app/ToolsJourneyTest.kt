@@ -86,7 +86,7 @@ class ToolsJourneyTest {
         }
         ui.waitUntil(10_000) { vm.settings.value?.let { it.model == model && it.tools == config } == true }
         ui.onNodeWithContentDescription("Сообщение").performClick().performTextInput("Check the sample")
-        ui.onNodeWithContentDescription("Отправить").performClick()
+        ui.onNodeWithContentDescription("Отправить").tapAtRest()
     }
 
     private fun waitText(text: String) =

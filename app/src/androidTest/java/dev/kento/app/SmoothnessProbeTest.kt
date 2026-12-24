@@ -174,7 +174,7 @@ class SmoothnessProbeTest {
         ui.onNodeWithContentDescription("Сообщение").performClick()
         ui.onNodeWithContentDescription("Сообщение").performTextInput("И что теперь?")
         reset()
-        ui.onNodeWithContentDescription("Отправить").performClick()
+        ui.onNodeWithContentDescription("Отправить").tapAtRest()
         ui.waitUntil(120_000) { ui.onAllNodesWithContentDescription("Остановить").fetchSemanticsNodes().isEmpty() &&
             ui.onAllNodesWithText("Разбор варианта 100").fetchSemanticsNodes().isNotEmpty() }
         ui.waitForIdle()
