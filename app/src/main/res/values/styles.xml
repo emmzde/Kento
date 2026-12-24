@@ -1,6 +1,8 @@
 <resources>
+    <!-- A resource, not a literal: the Android 12+ launch screen ignores literals and flashes the system white. -->
+    <color name="window">#000000</color>
     <style name="Theme.Kento" parent="android:style/Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#000000</item>
+        <item name="android:windowBackground">@color/window</item>
         <item name="android:statusBarColor">#000000</item>
         <item name="android:navigationBarColor">#000000</item>
         <item name="android:windowLightStatusBar">false</item>

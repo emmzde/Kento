@@ -33,6 +33,7 @@
 - Read an oversized answer limit as “as long as possible” instead of one token.
 - Report a missing system file picker on the backup and memory pages instead of closing the app.
 - Keep the root cause of an error in the local journal.
+- Open on black instead of a white flash when the system theme is light.
 
 ## 0.6.0
 
