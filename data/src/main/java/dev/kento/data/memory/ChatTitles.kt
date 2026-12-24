@@ -15,7 +15,7 @@ class ChatTitles(private val api: Provider) {
         val text = leadingSentences(firstMessage.trim(), 400)
         if (text.length < 3) return null
         val model = titleModel(s)
-        val settings = s.copy(model = model)
+        val settings = s.backgroundSettings()
         // A model that will think anyway needs room before the title; every other one gets a few tokens only.
         val limit = if (thinks(settings)) 400 else 24
         val temperature = 0.2

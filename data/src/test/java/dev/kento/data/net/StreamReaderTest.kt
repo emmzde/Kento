@@ -14,7 +14,7 @@ import org.junit.Test
 class StreamReaderTest {
     private fun recorded(name: String): String =
         checkNotNull(javaClass.getResource("/refuseless/$name.sse")) { name }.readBytes().toString(Charsets.UTF_8)
-    private fun parse(raw: String) = buildList { SseReader(wireJson).read(Buffer().writeUtf8(raw), ::add) }
+    private fun parse(raw: String) = readStream(Buffer().writeUtf8(raw))
     private fun List<Delta>.answer() = filter { !it.thinking && it.tool == null }.joinToString("") { it.text }
     private fun List<Delta>.thoughts() = filter { it.thinking }.joinToString("") { it.text }
     private fun events(raw: String) = raw.split("\n\n").filter(String::isNotBlank)
@@ -85,7 +85,7 @@ class StreamReaderTest {
             bytes.writeUtf8("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"").write(piece).writeUtf8("\"},\"finish_reason\":null}]}\n\n")
         }
         bytes.writeUtf8(events(recorded("plain")).last { it.contains("\"stop\"") } + "\n\ndata: [DONE]\n\n")
-        val out = buildList { SseReader(wireJson).read(bytes, ::add) }
+        val out = readStream(bytes)
         assertEquals("умножить 51.", out.answer())
     }
 

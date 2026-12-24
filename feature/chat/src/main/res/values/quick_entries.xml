@@ -1,0 +1,7 @@
+<resources>
+    <string name="kento_new_chat">New chat</string>
+    <string name="kento_voice">Voice</string>
+    <string name="kento_voice_mode">Voice mode</string>
+    <string name="kento_camera">Camera</string>
+    <string name="kento_widget">Kento shortcuts</string>
+</resources>

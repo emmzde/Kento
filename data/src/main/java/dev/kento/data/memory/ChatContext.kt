@@ -31,7 +31,8 @@ internal fun fit(text: String, bytes: Int): String {
  */
 internal fun inputBudget(s: Settings): Int {
     val window = (s.option()?.contextLength ?: 16384).coerceAtLeast(128)
-    return window - minOf(window / 4, s.maxTokens())
+    return if (s.option()?.contextLength != null) (window - s.maxTokens()).coerceAtLeast(0)
+        else window - minOf(window / 4, s.maxTokens())
 }
 /**
  * The window of background work (fact extraction): at most 128K however large the model's window grew, so a batch
@@ -62,7 +63,28 @@ internal fun textTokens(text: String): Int {
     val remainingBytes = text.toByteArray().size - ascii
     return (ascii + 3) / 4 + (remainingBytes + 2) / 3
 }
-internal fun estimatedTokens(turns: List<Turn>): Int = 3 + turns.sumOf { 6 + textTokens(it.content) + it.images.size * 512 }
+internal fun estimatedTokens(turns: List<Turn>): Int = 3 + turns.sumOf {
+    6 + textTokens(it.content) + it.images.size * 512 + maxOf(textTokens(it.replay), textTokens(it.reasoning))
+}
+
+/**
+ * An editable connection ID alone is not a trust boundary: a user can point that ID somewhere else.
+ * The fingerprint contains no key, request header or proxy credentials. Old unbound blobs are never replayed.
+ */
+private fun Settings.replayHeader(): String? {
+    val routing = runCatching { compatibility.forModel(model) }.getOrNull() ?: return null
+    val endpoint = listOf(id, model, provider, baseUrl.trimEnd('/'), routing.protocol, routing.chatPath)
+        .joinToString("") { it.length.toString() + ":" + it }
+    val digest = java.security.MessageDigest.getInstance("SHA-256").digest(endpoint.toByteArray())
+    return "kento-origin-v1:" + digest.joinToString("") { "%02x".format(it) } + "\n"
+}
+
+fun Settings.historyReplay(native: String): String {
+    if (native.isBlank() && provider != "deepseek") return ""
+    if (id.isBlank() || model.isBlank() || baseUrl.isBlank()) return ""
+    if ((allSecrets + apiKey + compatibility.headers.values).any { it.isNotEmpty() && native.contains(it) }) return ""
+    return (replayHeader() ?: return "") + native
+}
 
 /**
  * Builds one request: the system prompt (the user's blocks and the tool rules, the same in every request), the
@@ -82,8 +104,8 @@ class ChatContext(private val chats: ChatDao, private val memory: MemoryDao, api
     private val sentFrom = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     /** memory_search for this chat. Facts are saved by the background reader ([MemoryAnalysis]), not by the chat model. */
-    fun memoryTools(chat: String): List<dev.kento.data.tools.ChatTool> =
-        MemoryTools(memory, shown = { sentFrom[chat]?.let { chat to it } }).all()
+    fun memoryTools(chat: String, policy: MemoryPolicy? = null): List<dev.kento.data.tools.ChatTool> =
+        MemoryTools(memory, access = policy, shown = { sentFrom[chat]?.let { chat to it } }).all()
 
     /**
      * Facts the profile may choose from: the most important and newest few hundred, plus the best full-text matches
@@ -116,21 +138,25 @@ class ChatContext(private val chats: ChatDao, private val memory: MemoryDao, api
     suspend fun prepare(chat: String, s: Settings, research: Boolean = false, media: dev.kento.data.media.MediaInput? = null,
         previousMedia: Pair<Long, dev.kento.data.media.MediaInput>? = null, memorySettings: MemorySettings = MemorySettings(),
         tools: Set<String> = emptySet(), toolBytes: Int = 0, now: ZonedDateTime = ZonedDateTime.now(),
-        web: WebSearch? = null, files: List<Attachment> = emptyList(), compressing: () -> Unit = {}): PreparedContext {
+        web: WebSearch? = null, files: List<Attachment> = emptyList(), through: Long? = null,
+        compressing: () -> Unit = {}): PreparedContext {
         val scale = TokenScale.of(chats.lastPrompt(chat))
-        val loaded = history.load(chat, s, scale, compressing = compressing)
+        val loaded = history.load(chat, s, scale, through = through, compressing = compressing)
         val recent = loaded.rows
         val newest = recent.first()
+        check(through == null || newest.id == through)
+        val chatRow = chats.conversation(chat)
+        val allowMemory = memorySettings.enabled && chatRow?.temporary != true && chatRow?.memoryMode != "off"
         // The core of the dossier goes with every message, then the notes that match this very one. Both travel in
         // its runtime context, so a new topic brings its own notes without touching the cached prefix.
-        val facts = if (!memorySettings.enabled) emptyList() else {
+        val facts = if (!allowMemory) emptyList() else {
             val core = MemoryProfile.core(memory.core())
             core + MemoryProfile.select(candidates(newest.text), newest.text,
                 if (research) minOf(3, memorySettings.factsInContext) else memorySettings.factsInContext,
                 now.toInstant().toEpochMilli(), taken = core)
         }
         val prepared = assemble(recent, chats.contextSize(chat), facts, s, ContextRequest(research, media, previousMedia,
-            memorySettings.enabled, tools, toolBytes, now, web, files, loaded.summary?.text, scale))
+            allowMemory, tools, toolBytes, now, web, files, loaded.summary?.text, scale))
         sentFrom[chat] = prepared.from
         return prepared.context
     }
@@ -186,32 +212,41 @@ internal fun assemble(recent: List<Message>, total: Int, facts: List<MemoryEntry
     if (left < 0 && media != null) throw ProviderIssue(tr("Все вложения целиком не помещаются в контекст. Разделите сообщение или выберите модель с большим окном."))
     if (left < 0) throw ProviderIssue(tr("Сообщение и системный промпт превышают бюджет контекста"))
     // The summary counts against the history budget too; what is left goes to the verbatim part.
-    var tokens = s.historyTokens - (summary?.let(r.scale::of) ?: 0)
+    val reserved = r.toolBytes + textTokens(system) + textTokens(runtime) + textTokens(newest.text) + (media?.budget ?: 0) + 12
+    var tokens = s.historyBudget(reserved) - (summary?.let(r.scale::of) ?: 0)
     val history = mutableListOf<Turn>()
+    val origin by lazy { s.replayHeader() }
     var from = newest.id
     var shortened = false
     for (message in recent.drop(1)) {
         val attachment = r.previousMedia?.takeIf { it.first == message.id }?.second
         val text = historyText(message)
-        val size = r.scale.of(text)
-        if (attachment != null && cost(text) + attachment.budget <= left && size <= tokens) {
-            history += Turn(message.role, listOf(text, attachment.text).filter(String::isNotBlank).joinToString("\n\n"), attachment.images)
+        val bound = message.role == "assistant" && message.connectionId.isNotBlank() &&
+            message.connectionId == s.id && message.model == s.model && message.replay.isNotEmpty() &&
+            origin?.let { message.replay.startsWith(it) } == true
+        val replay = if (bound) message.replay.substringAfter('\n') else ""
+        val reasoning = if (bound && s.provider == "deepseek") message.thoughts else ""
+        val privateTokens = maxOf(textTokens(replay), textTokens(reasoning))
+        val size = r.scale.of(text) + privateTokens
+        if (attachment != null && cost(text) + attachment.budget <= left && size + attachment.budget <= tokens) {
+            history += Turn(message.role, listOf(text, attachment.text).filter(String::isNotBlank).joinToString("\n\n"),
+                attachment.images, files = attachment.files)
             left -= cost(text) + attachment.budget
-            tokens -= size
+            tokens -= size + attachment.budget
             from = message.id
             continue
         }
-        if (cost(text) > left || size > tokens) {
+        if (cost(text) + privateTokens > left || size > tokens) {
             shortened = true
             break
         }
-        history += Turn(message.role, text)
-        left -= cost(text)
+        history += Turn(message.role, text, replay = replay, reasoning = reasoning)
+        left -= cost(text) + privateTokens
         tokens -= size
         from = message.id
     }
     val current = Turn(newest.role, listOf(runtime, newest.text, media?.text.orEmpty()).filter(String::isNotBlank)
-        .joinToString("\n\n"), media?.images.orEmpty())
+        .joinToString("\n\n"), media?.images.orEmpty(), files = media?.files.orEmpty())
     val turns = (history.asReversed() + current).dropWhile { it.role != "user" }
     val messages = buildList<Turn> {
         if (system.isNotBlank()) add(Turn("system", system))
@@ -220,7 +255,8 @@ internal fun assemble(recent: List<Message>, total: Int, facts: List<MemoryEntry
         for (turn in turns) {
             if (lastOrNull()?.role == turn.role) {
                 val previous = removeAt(lastIndex)
-                add(turn.copy(content = previous.content + "\n\n" + turn.content, images = previous.images + turn.images))
+                add(turn.copy(content = previous.content + "\n\n" + turn.content, images = previous.images + turn.images,
+                    files = previous.files + turn.files))
             } else add(turn)
         }
     }

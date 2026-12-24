@@ -58,8 +58,9 @@ internal const val SUMMARY_BACKOFF_MS = 10 * 60_000L
 internal fun foldPlan(summary: String?, history: List<Message>, s: Settings, scale: TokenScale): List<Message>? {
     val sizes = history.map { scale.of(historyText(it)) }
     val total = (summary?.let(scale::of) ?: 0) + sizes.sum()
-    if (total <= s.historyTokens) return null
-    val keep = (s.historyTokens * HISTORY_KEEP).toInt()
+    val budget = s.historyBudget(0)
+    if (total <= budget) return null
+    val keep = (budget * HISTORY_KEEP).toInt()
     var kept = 0
     var used = 0
     while (kept < history.size && used + sizes[kept] <= keep) used += sizes[kept++]
@@ -99,14 +100,20 @@ internal class ChatHistory(private val store: SummaryStore,
      * The history of the next request. With [ahead] the newest message is history too: the fold runs right after a
      * reply, for the message the user has not written yet. [compressing] is called before the background model is.
      */
-    suspend fun load(chat: String, s: Settings, scale: TokenScale, ahead: Boolean = false, compressing: () -> Unit = {}): History =
+    suspend fun load(chat: String, s: Settings, scale: TokenScale, ahead: Boolean = false,
+        through: Long? = null, compressing: () -> Unit = {}): History =
         locks.getOrPut(chat) { Mutex() }.withLock {
-            var summary = store.summary(chat)
-            var rows = store.since(chat, summary?.upToMessageId ?: 0)
+            // In a comparison a fast sibling may already be done. All peers must still receive the same prompt.
+            var summary = store.summary(chat)?.takeIf { through == null || it.upToMessageId < through }
+            suspend fun rowsAfter(after: Long): List<Message> {
+                val rows = store.since(chat, after)
+                return if (through == null) rows else rows.filter { it.id <= through }
+            }
+            var rows = rowsAfter(summary?.upToMessageId ?: 0)
             if (summary != null && rows.isEmpty()) {
                 // A summary that reaches the newest message (an edit raced it) is not trusted; the chat is read whole.
                 summary = null
-                rows = store.since(chat, 0)
+                rows = rowsAfter(0)
             }
             if (rows.isEmpty()) return@withLock History(summary, rows)
             val history = if (ahead) rows else rows.drop(1)
@@ -115,7 +122,11 @@ internal class ChatHistory(private val store: SummaryStore,
             if (fold == null || summarize == null || pause) return@withLock History(summary, rows)
             compressing()
             try {
-                val text = summarize.invoke(s, summary?.text, fold).trim()
+                val scope = kotlinx.coroutines.currentCoroutineContext()[dev.kento.data.db.BillingScope]
+                val text = kotlinx.coroutines.withContext(dev.kento.data.db.BillingScope(chat, scope?.replyId,
+                    category = "summary", temporary = scope?.temporary == true)) {
+                    summarize.invoke(s, summary?.text, fold).trim()
+                }
                 if (text.isEmpty()) throw ProviderIssue("empty summary")
                 val next = ChatSummary(chat, fold.last().id, text, clock())
                 store.save(next)
@@ -137,7 +148,7 @@ internal class ChatHistory(private val store: SummaryStore,
  */
 class ChatSummaries(private val api: Provider, private val timeoutMs: Long = SUMMARY_TIMEOUT_MS) {
     suspend fun summarize(s: Settings, previous: String?, rows: List<Message>): String {
-        val model = s.copy(model = s.background())
+        val model = s.backgroundSettings()
         // A part stays near 100 thousand tokens even on a million-token model: the fold has to finish within
         // [SUMMARY_TIMEOUT_MS], and one summary of a huge part loses more than several updates of it.
         val room = minOf(backgroundBudget(model, cap = Int.MAX_VALUE), SUMMARY_PART_BYTES) - cost(SUMMARY_PROMPT) - 16_384

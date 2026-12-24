@@ -16,19 +16,45 @@ import dev.kento.core.ui.*
 import dev.kento.data.media.SpeechPresets
 import dev.kento.data.settings.SpeechEndpoint
 
-/**
- * Cloud dictation: the same kind of recognition ChatGPT and Gemini use. Groq's Whisper large-v3-turbo has a
- * free tier and costs $0.04 per hour of speech after it; nothing is added to the app's size.
- */
+/** Role-based dictation and the legacy standalone OpenAI-compatible endpoint. */
 @Composable
 internal fun SpeechCloud(endpoint: SpeechEndpoint, vm: SettingsEditor) {
+    val current by vm.book.collectAsStateWithLifecycle()
+    val book = current ?: return
     var presets by remember { mutableStateOf(false) }
     val checking by vm.checkingSpeech.collectAsStateWithLifecycle()
     val uri = LocalUriHandler.current
     val preset = SpeechPresets.all.firstOrNull { it.baseUrl == endpoint.baseUrl.trim().trimEnd('/') }
+    val options = book.voice
+    SectionLabel(tr("Голосовой режим"))
+    ChoiceGroup(Card) {
+        SwitchRow(tr("Голосовой режим при вызове помощника"), options.assistantVoice,
+            subtitle = tr("Если Kento выбран помощником Android. Запись начинается после нажатия.")) { enabled ->
+            vm.changeBook { it.copy(voice = it.voice.copy(assistantVoice = enabled)) }
+        }
+    }
+    Hint(tr("Для разговора удерживайте микрофон в чате. Выбор моделей распознавания, озвучки и разговора — в разделе «Модели»."))
+    if (book.forRole("tts") != null) {
+        FieldCard(tr("Голос для озвучки"), options.speechVoice, { name ->
+            vm.changeBook { it.copy(voice = it.voice.copy(speechVoice = name.take(128))) }
+        }, placeholder = "alloy")
+    } else Hint(tr("Озвучка на устройстве"))
+    if (book.forRole("voice") != null) {
+        FieldCard(tr("Голос для разговора"), options.realtimeVoice, { name ->
+            vm.changeBook { it.copy(voice = it.voice.copy(realtimeVoice = name.take(128))) }
+        }, placeholder = tr("По умолчанию"))
+        Hint(tr("Для прямого голосового соединения выберите модель Gemini Live или OpenAI Realtime."))
+    }
     SectionLabel(tr("Облачное распознавание"))
-    Hint(tr("Как в ChatGPT и Gemini: фраза целиком уходит большой модели, она понимает контекст и сама расставляет ") +
-        tr("знаки препинания. Работает при наличии сети и ничего не добавляет к размеру приложения."))
+    Hint(tr("Проверка отправит сервису полсекунды тишины. Сервис может взять плату за запрос."))
+    if (endpoint.connectionId.isNotBlank()) {
+        // Do not edit a copied connection key or proxy here. Model roles are the source of truth.
+        Hint(tr("Модель: {0}. Изменить подключение можно в разделе «Модели».", endpoint.model))
+        CardAction(if (checking) tr("Проверяем…") else tr("Проверить"), vm::checkSpeech, enabled = !checking && endpoint.configured)
+        CardAction(tr("Отключить облачное распознавание"), { vm.changeBook { it.withRole("speech", "", "") } })
+        return
+    }
+    Hint(tr("После записи вся фраза передаётся выбранному сервису. Для распознавания на устройстве оставьте этот раздел пустым."))
     ChoiceGroup(Card) {
         Box {
             NavigationRow(tr("Сервис"), preset?.name ?: if (endpoint.configured) tr("Свой сервер") else tr("Не задан"),
@@ -47,6 +73,5 @@ internal fun SpeechCloud(endpoint: SpeechEndpoint, vm: SettingsEditor) {
     SecretField(tr("API-ключ"), endpoint.apiKey, { v -> vm.editSpeech { it.copy(apiKey = v) } })
     CardAction(if (checking) tr("Проверяем…") else tr("Проверить"), vm::checkSpeech, enabled = !checking && endpoint.configured)
     if (preset != null && endpoint.apiKey.isBlank()) CardAction(tr("Получить ключ {0}", preset.name), { uri.openUri(preset.keyPage) })
-    Hint(tr("Groq: бесплатный ключ без карты, около 2 часов речи в час; дальше $0.04 за час. Ключ хранится зашифрованным."))
     if (endpoint.configured) CardAction(tr("Отключить облачное распознавание"), { vm.editSpeech { SpeechEndpoint() } })
 }

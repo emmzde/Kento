@@ -8,7 +8,8 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /** A page the research came across: [read] when Kento opened it, otherwise a search result the model saw. */
 @Serializable
-data class Visit(val url: String, val title: String = "", val read: Boolean = false) {
+data class Visit(val url: String, val title: String = "", val read: Boolean = false,
+    val excerpt: String = "", val published: String? = null) {
     val host: String get() = url.toHttpUrlOrNull()?.host?.removePrefix("www.") ?: url.take(40)
 }
 
@@ -19,16 +20,20 @@ data class Visit(val url: String, val title: String = "", val read: Boolean = fa
  */
 @Serializable
 data class Trail(val queries: List<String> = emptyList(), val visits: List<Visit> = emptyList(), val at: Int = -1,
-    val seconds: Int = 0) {
+    val seconds: Int = 0, val stage: String = "", val plan: List<String> = emptyList()) {
     val sites: List<String> get() = visits.map { it.host }.distinct()
     val read: List<Visit> get() = visits.filter { it.read }
     val isEmpty get() = queries.isEmpty() && visits.isEmpty()
+    fun source(url: String): Visit? {
+        val cleaned = cleanUrl(url) ?: return null
+        return visits.firstOrNull { cleanUrl(it.url) == cleaned }
+    }
     fun encode(): String = if (isEmpty) "" else trailJson.encodeToString(this)
 
     companion object {
         fun decode(raw: String): Trail? = raw.takeIf(String::isNotBlank)?.let { runCatching { trailJson.decodeFromString<Trail>(it) }.getOrNull() }
         /** Answers saved before 0.6 kept only their sources; they show as read pages. */
-        fun ofSources(sources: List<dev.kento.data.db.Source>) = Trail(visits = sources.map { Visit(it.url, it.title, read = true) })
+        fun ofSources(sources: List<dev.kento.data.db.Source>) = Trail(visits = sources.distinctBy { it.url }.map { Visit(it.url, it.title, read = true) })
     }
 }
 
@@ -44,18 +49,26 @@ class TrailRecorder(private val mark: () -> Int = { 0 }, private val changed: (T
 
     private fun update(change: (Trail) -> Trail) { state.update(change); changed(state.value) }
 
+    fun stage(label: String, plan: List<String>? = null) = update {
+        it.copy(stage = label, plan = plan ?: it.plan, at = if (it.at < 0) mark() else it.at)
+    }
+
     fun query(text: String) = update { t ->
         t.copy(queries = (t.queries + text.trim()).distinct().takeLast(40), at = if (t.at < 0) mark() else t.at)
     }
 
     fun found(hits: List<SearchHit>) = update { t ->
         val known = t.visits.map { it.url }.toSet()
-        t.copy(visits = (t.visits + hits.filter { it.url !in known }.map { Visit(it.url, it.title) }).take(120))
+        t.copy(visits = (t.visits + hits.distinctBy { it.url }.filter { it.url !in known }.map {
+            Visit(it.url, it.title.take(200), excerpt = compact(it.excerpt, 350), published = it.date?.take(48))
+        }).take(120))
     }
 
-    fun read(url: String, title: String) = update { t ->
+    fun read(url: String, title: String, excerpt: String = "", published: String? = null) = update { t ->
         val existing = t.visits.indexOfFirst { it.url == url }
-        val visit = Visit(url, title.ifBlank { t.visits.getOrNull(existing)?.title.orEmpty() }, read = true)
+        val old = t.visits.getOrNull(existing)
+        val visit = Visit(url, title.ifBlank { old?.title.orEmpty() }.take(200), read = true,
+            excerpt = compact(excerpt, 420).ifBlank { old?.excerpt.orEmpty() }, published = published?.take(48) ?: old?.published)
         t.copy(visits = if (existing >= 0) t.visits.toMutableList().also { it[existing] = visit } else (t.visits + visit).take(120),
             at = if (t.at < 0) mark() else t.at)
     }

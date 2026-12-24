@@ -2,6 +2,7 @@ package dev.kento.data.media
 
 import dev.kento.core.text.tr
 import dev.kento.data.net.ProviderIssue
+import dev.kento.data.db.RequestBilling
 import dev.kento.data.settings.SpeechEndpoint
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -36,7 +37,8 @@ class SpeechApi(private val client: OkHttpClient = defaultClient) {
      * Text of [pcm] (16 kHz mono). [prompt] carries the end of what was already said, so a long dictation sent in pieces
      * keeps its spelling and punctuation; [language] is an ISO code or null for detection.
      */
-    suspend fun transcribe(endpoint: SpeechEndpoint, pcm: FloatArray, prompt: String? = null, language: String? = null): String =
+    suspend fun transcribe(endpoint: SpeechEndpoint, pcm: FloatArray, prompt: String? = null, language: String? = null,
+        chat: String = ""): String =
         withContext(Dispatchers.IO) {
             val base = endpoint.baseUrl.trim().trimEnd('/').removeSuffix("/audio/transcriptions")
             val body = MultipartBody.Builder().setType(MultipartBody.FORM)
@@ -49,31 +51,26 @@ class SpeechApi(private val client: OkHttpClient = defaultClient) {
                 }
                 .addFormDataPart("file", "speech.wav", wav(pcm).toRequestBody("audio/wav".toMediaType()))
                 .build()
-            val request = Request.Builder().url("$base/audio/transcriptions").post(body)
+            val request = Request.Builder().url(voiceUrl(base).newBuilder().addPathSegments("audio/transcriptions").build())
+                .post(body.singleUse())
                 .apply { if (endpoint.apiKey.isNotBlank()) header("Authorization", "Bearer " + endpoint.apiKey.trim()) }
                 .build()
-            client.newCall(request).execute().use { response ->
-                val text = response.body?.string().orEmpty()
+            RequestBilling.checkMedia(null)
+            client.voiceClient(endpoint.proxy).newCall(request).voiceResponse { response ->
                 if (!response.isSuccessful) throw ProviderIssue(when (response.code) {
                     401, 403 -> tr("Распознавание речи: проверьте ключ API")
                     404 -> tr("Распознавание речи: сервис не поддерживает audio/transcriptions")
                     429 -> tr("Распознавание речи: превышен лимит запросов")
                     else -> tr("Распознавание речи: ошибка HTTP {0}", response.code)
-                } + detail(text), response.code)
+                }, response.code)
+                recordVoice(endpoint.connectionId, endpoint.model, "stt", chat)
+                val text = response.peekBody(1_048_576L).string()
                 // response_format=json gives {"text": …}; some servers ignore it and answer with plain text.
                 runCatching { (json.parseToJsonElement(text) as? JsonObject)?.get("text") as? JsonPrimitive }.getOrNull()
                     ?.contentOrNull?.trim() ?: text.trim().takeUnless { it.startsWith("{") }.orEmpty()
             }
         }
 
-    private fun detail(body: String): String {
-        val message = runCatching {
-            val o = json.parseToJsonElement(body) as? JsonObject
-            ((o?.get("error") as? JsonObject)?.get("message") as? JsonPrimitive)?.contentOrNull
-                ?: (o?.get("error") as? JsonPrimitive)?.contentOrNull ?: (o?.get("message") as? JsonPrimitive)?.contentOrNull
-        }.getOrNull()?.take(200)
-        return if (message.isNullOrBlank()) "" else ": $message"
-    }
 }
 
 /** 16-bit PCM WAV of 16 kHz mono samples in −1…1. */

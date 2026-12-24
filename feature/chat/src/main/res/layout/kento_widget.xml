@@ -1,0 +1,19 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:orientation="horizontal" android:layout_width="match_parent" android:layout_height="match_parent"
+    android:gravity="center" android:background="@drawable/kento_widget_panel" android:padding="6dp">
+    <TextView android:id="@+id/kento_new" android:layout_width="0dp" android:layout_height="match_parent"
+        android:layout_weight="1" android:gravity="center" android:paddingVertical="5dp"
+        android:drawableTop="@drawable/kento_new" android:drawablePadding="3dp"
+        android:fontFamily="sans-serif-medium" android:text="@string/kento_new_chat"
+        android:textColor="#FFFFFF" android:textSize="12sp" android:maxLines="1" android:ellipsize="end" />
+    <TextView android:id="@+id/kento_voice" android:layout_width="0dp" android:layout_height="match_parent"
+        android:layout_weight="1" android:gravity="center" android:paddingVertical="5dp"
+        android:drawableTop="@drawable/kento_wave" android:drawablePadding="3dp"
+        android:fontFamily="sans-serif-medium" android:text="@string/kento_voice"
+        android:textColor="#FFFFFF" android:textSize="12sp" android:maxLines="1" android:ellipsize="end" />
+    <TextView android:id="@+id/kento_camera" android:layout_width="0dp" android:layout_height="match_parent"
+        android:layout_weight="1" android:gravity="center" android:paddingVertical="5dp"
+        android:drawableTop="@drawable/kento_camera" android:drawablePadding="3dp"
+        android:fontFamily="sans-serif-medium" android:text="@string/kento_camera"
+        android:textColor="#FFFFFF" android:textSize="12sp" android:maxLines="1" android:ellipsize="end" />
+</LinearLayout>

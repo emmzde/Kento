@@ -20,7 +20,7 @@ internal fun WebOptions(web: WebSettings, vm: SettingsEditor) {
     Spacer(Modifier.height(4.dp))
     ChoiceGroup(Card) {
         SwitchRow(tr("Модель ищет сама"), web.modelDecides, tr("Любая модель сама решает, когда искать и какие страницы читать, в том числе по просьбе «посмотри в сети». ") +
-            tr("Кнопка глобуса в чате заставляет искать всегда"), Glyph.Globe) { on ->
+            tr("Для обязательного поиска включите веб-поиск в меню «+»"), Glyph.Globe) { on ->
             vm.editWeb { it.copy(modelDecides = on) }
         }
     }

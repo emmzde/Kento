@@ -13,9 +13,12 @@ import java.io.File
  * It spends money, so it runs only with `KENTO_LIVE=1` and `KENTO_LIVE_IMAGES=1`.
  */
 class OpenUncensoredLiveTest {
-    private val key = System.getenv("OPENUNCENSORED_API_KEY")?.takeIf(String::isNotBlank) ?: listOf(File(".env"), File("../.env"))
-        .firstOrNull(File::exists)?.readLines()?.firstOrNull { it.startsWith("OPENUNCENSORED_API_KEY=") }
-        ?.substringAfter('=')?.trim()?.split(Regex("\\s+"))?.firstOrNull()
+    // Constructing a skipped JUnit test must never load an account credential.
+    private val key by lazy {
+        System.getenv("OPENUNCENSORED_API_KEY")?.takeIf(String::isNotBlank) ?: listOf(File(".env"), File("../.env"))
+            .firstOrNull(File::exists)?.readLines()?.firstOrNull { it.startsWith("OPENUNCENSORED_API_KEY=") }
+            ?.substringAfter('=')?.trim()?.split(Regex("\\s+"))?.firstOrNull()
+    }
 
     @Test fun cheapestModelDrawsAPictureAndReportsItsPrice(): Unit = runBlocking {
         assumeTrue("set KENTO_LIVE=1 and KENTO_LIVE_IMAGES=1", System.getenv("KENTO_LIVE") == "1" && System.getenv("KENTO_LIVE_IMAGES") == "1")

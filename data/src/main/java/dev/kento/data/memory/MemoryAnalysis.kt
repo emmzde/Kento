@@ -137,7 +137,7 @@ internal class MemoryAnalysis(private val dao: MemoryDao, private val api: Provi
         val asked = batch.filter { it.role == "user" }
         // Replies alone carry nothing about the user: the cursor moves on without a request.
         if (asked.isEmpty()) return dao.commit(chat, after, batch.map { it.id }, emptyList())
-        val model = s.copy(model = s.background())
+        val model = s.backgroundSettings()
         val notes = dao.related(asked.joinToString("\n") { it.text }, RELATED_NOTES)
         val notesJson = notesInput(notes)
         val budget = backgroundBudget(model) - cost(memoryPrompt) - cost(SAVE_FACTS.toString()) - cost(notesJson.toString()) - 64
@@ -175,13 +175,18 @@ internal fun saveFactsRequest(notes: JsonArray, messages: JsonArray): List<Turn>
 
 /** The arguments of the forced save_facts call on [model]; text the model writes around it is ignored. */
 internal suspend fun askSaveFacts(api: Provider, model: Settings, notes: JsonArray, messages: JsonArray): JsonObject {
+    if (!model.supportsForcedChoice() || model.option()?.tools == false)
+        throw ProviderIssue(tr("Фоновая модель не поддерживает обязательный вызов инструмента. Выберите другую модель для памяти."),
+            422, code = "memory_tool_unsupported")
     val calls = mutableListOf<ToolCall>()
     // A model that cannot switch reasoning off thinks first and needs room for it.
     val limit = if (model.quietEffort() == "off" || model.quietEffort() == null) 2_048 else 8_192
-    api.stream(model, saveFactsRequest(notes, messages), tools = JsonArray(listOf(SAVE_FACTS)), toolChoice = ToolNames.SAVE_FACTS,
+    // A background task must not move private notes to a chat fallback just because this model declined a tool.
+    api.stream(model.copy(fallbacks = emptyList()), saveFactsRequest(notes, messages), tools = JsonArray(listOf(SAVE_FACTS)), toolChoice = ToolNames.SAVE_FACTS,
         maxTokens = limit).collect { delta -> delta.tool?.let(calls::add) }
     val call = calls.firstOrNull { it.name == ToolNames.SAVE_FACTS }
-        ?: throw ProviderIssue("${model.model} did not call ${ToolNames.SAVE_FACTS}")
+        ?: throw ProviderIssue(tr("Фоновая модель не вызвала инструмент сохранения фактов. Проверьте выбор модели памяти."),
+            422, code = "memory_tool_missing")
     return runCatching { wireJson.parseToJsonElement(call.arguments).jsonObject }.getOrNull()
         ?: throw ProviderIssue("${ToolNames.SAVE_FACTS} arguments are not a JSON object")
 }

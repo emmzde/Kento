@@ -34,9 +34,9 @@ internal fun AdvancedPage(s: Settings, vm: SettingsEditor) {
     val model = s.model
     val sampling = s.sampling()
     fun change(next: Sampling) = vm.edit { it.withSampling(next) }
-    // Refuseless accepts every one of these parameters (checked live) and publishes no defaults of its own.
-    fun takes(@Suppress("UNUSED_PARAMETER") name: String) = true
-    fun default(@Suppress("UNUSED_PARAMETER") name: String): Double? = null
+    val allowed = s.option()?.supportedParameters
+    fun takes(name: String) = name !in s.compatibility.omit && (allowed == null || name in allowed ||
+        name == "max_tokens" && ("max_output_tokens" in allowed || "max_completion_tokens" in allowed))
 
     Spacer(Modifier.height(4.dp))
     if (model.isBlank()) {
@@ -45,42 +45,44 @@ internal fun AdvancedPage(s: Settings, vm: SettingsEditor) {
     }
     Hint(tr("Для модели {0}. У каждой модели свои значения. «По умолчанию» значит, что параметр не отправляется ", model) +
         tr("и модель работает со своими настройками."))
+    if (allowed == null && s.provider != "refuseless") Hint(tr("Набор параметров не подтверждён провайдером."))
     SectionLabel(tr("Генерация"))
     ChoiceGroup(Card) {
         Param(tr("Температура"), tr("Ниже — точнее и предсказуемее, выше — разнообразнее. При «каше» из символов и языков уменьшите"),
-            sampling.temperature, 0.0..2.0, 0.05, default("temperature"), takes("temperature")) { change(sampling.copy(temperature = it)) }
+            sampling.temperature, 0.0..2.0, 0.05, takes("temperature")) { change(sampling.copy(temperature = it)) }
         ChoiceDivider()
         Param("Top P", tr("Модель выбирает только из самых вероятных слов с суммарной вероятностью P"),
-            sampling.topP, 0.0..1.0, 0.01, default("top_p"), takes("top_p")) { change(sampling.copy(topP = it)) }
+            sampling.topP, 0.0..1.0, 0.01, takes("top_p")) { change(sampling.copy(topP = it)) }
         ChoiceDivider()
         Param("Min P", tr("Отсекает слова, вероятность которых ниже доли от самого вероятного. Хорошо убирает мусорные токены"),
-            sampling.minP, 0.0..1.0, 0.01, default("min_p"), takes("min_p")) { change(sampling.copy(minP = it)) }
+            sampling.minP, 0.0..1.0, 0.01, takes("min_p")) { change(sampling.copy(minP = it)) }
         ChoiceDivider()
         Param("Top K", tr("Сколько самых вероятных слов рассматривать на каждом шаге"),
-            sampling.topK?.toDouble(), 0.0..200.0, 1.0, default("top_k"), takes("top_k")) { change(sampling.copy(topK = it?.roundToInt())) }
+            sampling.topK?.toDouble(), 0.0..200.0, 1.0, takes("top_k")) { change(sampling.copy(topK = it?.roundToInt())) }
     }
     SectionLabel(tr("Повторы"))
     ChoiceGroup(Card) {
         Param(tr("Штраф за частоту"), tr("Чем выше, тем реже модель повторяет одни и те же слова"),
-            sampling.frequencyPenalty, -2.0..2.0, 0.05, default("frequency_penalty"), takes("frequency_penalty")) {
+            sampling.frequencyPenalty, -2.0..2.0, 0.05, takes("frequency_penalty")) {
             change(sampling.copy(frequencyPenalty = it))
         }
         ChoiceDivider()
         Param(tr("Штраф за присутствие"), tr("Подталкивает к новым темам и словам"),
-            sampling.presencePenalty, -2.0..2.0, 0.05, default("presence_penalty"), takes("presence_penalty")) {
+            sampling.presencePenalty, -2.0..2.0, 0.05, takes("presence_penalty")) {
             change(sampling.copy(presencePenalty = it))
         }
         ChoiceDivider()
         Param(tr("Штраф за повторы"), tr("1 — без штрафа. Используется открытыми моделями (llama.cpp, vLLM)"),
-            sampling.repetitionPenalty, 0.5..2.0, 0.01, default("repetition_penalty"), takes("repetition_penalty")) {
+            sampling.repetitionPenalty, 0.5..2.0, 0.01, takes("repetition_penalty")) {
             change(sampling.copy(repetitionPenalty = it))
         }
     }
     SectionLabel(tr("Ответ"))
     NumberField(tr("Максимум токенов ответа"), sampling.maxTokens?.toLong(), takes("max_tokens"),
         tr("Ограничивает длину ответа и расход. У думающих моделей сюда входят и рассуждения. Без значения — по уровню рассуждений: 8 192 для off, 16 384 для low, 32 768 для high, 65 536 для max. ") +
-            tr("Refuseless заранее резервирует на балансе цену промпта и этого числа токенов")) {
-        change(sampling.copy(maxTokens = it?.toInt()?.coerceAtLeast(1)))
+            if (s.provider == "refuseless") tr("Refuseless заранее резервирует на балансе цену промпта и этого числа токенов")
+            else tr("Учитывается ограничение выбранной модели.")) {
+        change(sampling.withMaxTokens(it))
     }
     NumberField("Seed", sampling.seed, takes("seed"), tr("С одинаковым seed и температурой ответы повторяются, если провайдер это поддерживает")) {
         change(sampling.copy(seed = it))
@@ -98,7 +100,7 @@ private fun format(value: Double, step: Double): String {
 
 @Composable
 private fun Param(title: String, help: String, value: Double?, range: ClosedFloatingPointRange<Double>, step: Double,
-    default: Double?, enabled: Boolean, change: (Double?) -> Unit) {
+    enabled: Boolean, change: (Double?) -> Unit) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp).alpha(if (enabled) 1f else .45f),
         verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -106,7 +108,6 @@ private fun Param(title: String, help: String, value: Double?, range: ClosedFloa
             Text(when {
                 !enabled -> tr("Модель не принимает")
                 value != null -> format(value, step)
-                default != null -> tr("По умолчанию · ") + format(default, step)
                 else -> tr("По умолчанию")
             }, color = if (value != null) Accent else Muted, fontSize = 14.5.sp)
             if (value != null && enabled) {
@@ -117,7 +118,7 @@ private fun Param(title: String, help: String, value: Double?, range: ClosedFloa
             }
         }
         Text(help, color = Muted, fontSize = 13.sp, lineHeight = 17.sp)
-        val position = (value ?: default ?: (range.start + range.endInclusive) / 2).coerceIn(range)
+        val position = (value ?: (range.start + range.endInclusive) / 2).coerceIn(range)
         val steps = ((range.endInclusive - range.start) / step).roundToInt() - 1
         Slider(position.toFloat(), { picked ->
             val snapped = range.start + ((picked - range.start) / step).roundToInt() * step

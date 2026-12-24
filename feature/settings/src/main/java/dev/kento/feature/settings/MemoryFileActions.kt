@@ -54,16 +54,17 @@ internal fun MemoryFileActions(memory: MemoryDao, report: (String) -> Unit) {
             archive.restore { checkNotNull(resolver.openInputStream(uri)) }
         }
     }
+    fun choose(launch: () -> Unit) = runCatching(launch).onFailure { report(tr("Не удалось открыть файл")) }
     Box {
         IconButton(onClick = { menu = true }, enabled = !busy) { Symbol(Glyph.More, tr("Действия"), Paper) }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             DropdownMenuItem(text = { Text(tr("Экспорт памяти")) }, onClick = {
                 menu = false
-                export.launch("Kento-memory.json")
+                choose { export.launch("Kento-memory.json") }
             })
             DropdownMenuItem(text = { Text(tr("Импорт памяти")) }, onClick = {
                 menu = false
-                import.launch(arrayOf("application/json"))
+                choose { import.launch(arrayOf("application/json")) }
             })
             DropdownMenuItem(text = { Text(tr("Очистить память")) }, onClick = {
                 menu = false

@@ -8,6 +8,8 @@ import dev.kento.data.settings.SettingsStore
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import dev.kento.data.memory.MemoryWorker
 import dev.kento.data.web.WebAccess
 import dev.kento.data.web.SearchAccess
@@ -17,16 +19,29 @@ import dev.kento.data.web.WebCache
 import dev.kento.feature.chat.ChatDictation
 import dev.kento.feature.chat.DictationHost
 
+private const val SEARCH_LOG_TAG = "KentoSearch"
+
 internal fun traceSearch(event: String) {
-    if (Log.isLoggable("KentoSearch", Log.DEBUG)) Log.d("KentoSearch", event)
+    if (Log.isLoggable(SEARCH_LOG_TAG, Log.DEBUG)) Log.d(SEARCH_LOG_TAG, event)
 }
 
-open class KentoApp : Application(), DictationHost, dev.kento.data.net.ProviderHost {
+open class KentoApp : Application(), DictationHost, dev.kento.data.net.ProviderHost, dev.kento.feature.settings.PrivacyController {
     override fun onCreate() {
         super.onCreate()
         dev.kento.core.text.I18n.init(this)
         dev.kento.core.ui.Appearance.load(this)
         dev.kento.data.log.Journal.init(this)
+        dev.kento.data.net.RequestHistory.init(this)
+        dev.kento.data.settings.KnowledgeBase.init(this)
+        dev.kento.data.db.RequestBilling.install(database, settings)
+        scope.launch {
+            settings.profiles.catch { }.collect { book -> dev.kento.data.log.Journal.protect(book.secrets()) }
+        }
+        scope.launch {
+            settings.profiles.catch { }.map { it.weeklyUpdates }.distinctUntilChanged().collect { enabled ->
+                dev.kento.data.settings.ReleaseCheck.schedule(this@KentoApp, enabled)
+            }
+        }
         // The engine posts "answer ready" only when no screen of the app is visible.
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             var started = 0
@@ -54,7 +69,9 @@ open class KentoApp : Application(), DictationHost, dev.kento.data.net.ProviderH
     override val dictation by lazy {
         ChatDictation(this).also { voice ->
             // Cloud transcription follows the speech settings as soon as they are saved.
-            scope.launch { settings.profiles.catch { }.collect { voice.cloud = it.speech.takeIf { s -> s.configured } } }
+            scope.launch { settings.profiles.catch { }.collect { book ->
+                voice.cloud = book.speech.takeIf { s -> s.configured && book.profiles.none { it.id == s.connectionId && it.needsReview } }
+            } }
         }
     }
     val database by lazy { KentoDb.open(this) }
@@ -67,8 +84,40 @@ open class KentoApp : Application(), DictationHost, dev.kento.data.net.ProviderH
     val webCache by lazy { WebCache(database.web(), ::traceSearch) }
     open val web: SearchAccess by lazy { WebAccess(searchBrowser, webCache, AndroidPageRenderer(this)) }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    override suspend fun eraseKento() {
+        val work = androidx.work.WorkManager.getInstance(this)
+        withContext(Dispatchers.IO) { work.cancelAllWork().result.get(15, java.util.concurrent.TimeUnit.SECONDS) }
+        chatEngine.stop()
+        withContext(Dispatchers.Main.immediate) {
+            dictation.cancel()
+            for (name in listOf("DictationService", "GenerationService")) {
+                stopService(android.content.Intent().setClassName(this@KentoApp, "dev.kento.feature.chat." + name))
+            }
+            getSystemService(android.app.NotificationManager::class.java).cancelAll()
+            runCatching {
+                val cookies = android.webkit.CookieManager.getInstance()
+                val completed = CompletableDeferred<Unit>()
+                cookies.removeAllCookies { completed.complete(Unit) }
+                withTimeoutOrNull(3000) { completed.await() }
+                cookies.flush()
+                android.webkit.WebStorage.getInstance().deleteAllData()
+            }
+        }
+        withContext(Dispatchers.IO) {
+            dev.kento.data.net.RequestHistory.resetAll()
+            dev.kento.data.log.Journal.clear()
+            settings.reset()
+        }
+        // Android clears Room, all package files, caches, external app-specific directories and WebView,
+        // then terminates this process. Never walk shared storage or delete a user's exported documents.
+        check(getSystemService(android.app.ActivityManager::class.java).clearApplicationUserData())
+    }
+
     val recovery by lazy { scope.async {
+        dev.kento.data.backup.Backup.clearInterrupted(media)
         db.recoverInterrupted()
+        db.purgeTemporary()
         media.recover()
         val book = settings.profiles.catch { /* SettingsScreen reports unreadable profiles. */ }.firstOrNull()
         // Facts the user shared in a reply that finished while the app was gone are read now.

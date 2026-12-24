@@ -22,6 +22,8 @@ import kotlin.math.sqrt
 internal class WhisperDictation(private val context: Context, val words: (String) -> Unit, val complete: (String?) -> Unit,
     private val longest: Int = 18, private val shortest: Double = .2, private val pause: Double = .6,
     private val recognize: suspend (FloatArray, String) -> String = { pcm, _ -> OfflineSpeech.recognize(context, pcm) }) {
+    @Volatile var level = 0f
+        private set
     private val ending = AtomicBoolean(false)
     private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
 
@@ -52,7 +54,9 @@ internal class WhisperDictation(private val context: Context, val words: (String
                                 val n = mic.read(frame, 0, frame.size)
                                 if (n <= 0) error(tr("Не удалось получить звук с микрофона"))
                                 val samples = FloatArray(n) { frame[it] / 32768f }
-                                val speech = sqrt(samples.sumOf { (it * it).toDouble() } / n) > .008
+                                val rms = sqrt(samples.sumOf { (it * it).toDouble() } / n)
+                                level = (rms * 10).toFloat().coerceIn(0f, 1f)
+                                val speech = rms > .008
                                 if (length == 0 && !speech) {
                                     lead.addLast(samples)
                                     if (lead.size > 12) lead.removeFirst()

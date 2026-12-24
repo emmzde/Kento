@@ -1,152 +1,160 @@
 package dev.kento.data.backup
 
-import dev.kento.core.text.tr
-
+import androidx.room.withTransaction
 import dev.kento.data.db.*
 import dev.kento.data.media.LocalMedia
 import dev.kento.data.memory.MemorySnapshot
 import dev.kento.data.settings.ProfileBook
 import dev.kento.data.settings.SettingsStore
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.UUID
-import java.util.zip.ZipEntry
-import java.util.zip.ZipInputStream
-import java.util.zip.ZipOutputStream
 
-@Serializable
-internal data class BackupChat(val id: String, val title: String, val updatedAt: Long, val pinned: Boolean,
-    val messages: List<BackupMessage>)
-
-@Serializable
-internal data class BackupMessage(val id: Long, val role: String, val text: String, val thoughts: String, val state: String,
-    val model: String, val issue: String, val imageGeneration: Boolean, val createdAt: Long, val sources: String,
-    val attachments: List<BackupFile> = emptyList())
-
-@Serializable
-internal data class BackupFile(val id: String, val name: String, val mime: String, val bytes: Long, val hash: String,
-    val includeOcr: Boolean)
-
-@Serializable
-internal data class BackupManifest(val format: Int, val created: Long, val chats: Int, val messages: Int, val files: Int)
-
-/** What a restore added, for the message the user sees. */
-data class Restored(val chats: Int, val messages: Int, val files: Int, val skipped: Int)
-
-/**
- * One ZIP with everything a new phone needs: chats with messages, thoughts, sources and attachments, the dossier
- * and the settings. API keys of connections, search engines and the image API never enter the file, so a copy
- * sent to the cloud or a friend leaks no account. Restoring merges: chats already on the device are kept as they
- * are, new ones are added with their files, and settings are taken over without touching the keys already here.
- */
+/** Password-less copies are standard ZIPs. Encrypted copies never write a plaintext ZIP on export. */
 class Backup(private val db: KentoDb, private val media: LocalMedia, private val settings: SettingsStore) {
-    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    suspend fun save(openOutput: () -> OutputStream) = save(null, openOutput)
 
-    suspend fun save(openOutput: () -> OutputStream) = withContext(Dispatchers.IO) {
-        val chats = db.backup().chats()
-        val files = mutableListOf<Attachment>()
-        val payload = chats.map { chat ->
-            val attachments = db.backup().attachments(chat.id).groupBy { it.messageId }
-            BackupChat(chat.id, chat.title, chat.updatedAt, chat.pinned, db.backup().messages(chat.id).map { m ->
-                val own = attachments[m.id].orEmpty().also { files += it }
-                BackupMessage(m.id, m.role, m.text, m.thoughts, m.state, m.model, m.issue, m.imageGeneration, m.createdAt, m.sources,
-                    own.map { BackupFile(it.id, it.name, it.mime, it.bytes, it.hash, it.includeOcr) })
-            })
-        }
-        val book = settings.profiles.firstOrNullSafe()?.let(::withoutSecrets)
-        ZipOutputStream(openOutput().buffered()).use { zip ->
-            fun text(name: String, value: String) {
-                zip.putNextEntry(ZipEntry(name)); zip.write(value.toByteArray()); zip.closeEntry()
-            }
-            text("manifest.json", json.encodeToString(BackupManifest(1, System.currentTimeMillis(), payload.size,
-                payload.sumOf { it.messages.size }, files.size)))
-            text("chats.json", json.encodeToString(payload))
-            text("memory.json", json.encodeToString(db.memory().snapshot()))
-            if (book != null) text("settings.json", json.encodeToString(book))
-            for (file in files) {
-                val source = media.file(file)
-                if (!source.isFile) continue
-                zip.putNextEntry(ZipEntry("media/" + file.id))
-                source.inputStream().use { it.copyTo(zip) }
-                zip.closeEntry()
-            }
+    suspend fun save(password: CharArray?, openOutput: () -> OutputStream) = withContext(Dispatchers.IO) {
+        val book = settings.profiles.first()
+        check(!settings.unreadable.value) // Do not export with a partial list of secrets.
+        val records = snapshot(book)
+        openOutput().buffered().use { output ->
+            BackupZip.write(records, media.directory, BackupEnvelope.output(output, password))
         }
     }
 
-    suspend fun restore(openInput: () -> InputStream): Restored = withContext(Dispatchers.IO) {
-        // Files go to a staging folder first; nothing touches the database until the archive has been read whole.
-        val staging = File(media.directory.parentFile, "restore-" + UUID.randomUUID()).apply { mkdirs() }
+    private suspend fun snapshot(book: ProfileBook): BackupRecords {
+        val redact = BackupRedactor(book)
+        val accounts = redact.settings(book)
+        fun Attachment.export() = BackupFile(id, redact.text(name), mime, bytes, hash, includeOcr, origin)
+        return db.withTransaction {
+            val dao = db.backup()
+            val temporary = dao.temporaryIds().toSet()
+            val messageChats = hashMapOf<Long, String>()
+            val chats = dao.chats().map { chat ->
+                val attachments = dao.attachments(chat.id).groupBy { it.messageId }
+                val messages = dao.messages(chat.id).map { m ->
+                    messageChats[m.id] = chat.id
+                    BackupMessage(m.id, m.role, redact.text(m.text), redact.text(m.thoughts), m.state,
+                        redact.text(m.model), redact.text(m.issue), m.imageGeneration, m.createdAt,
+                        redact.text(m.sources), attachments[m.id].orEmpty().map { it.export() },
+                        redact.text(m.usage), redact.text(m.research), m.promptTokens, m.promptEstimate,
+                        m.parentId, m.connectionId, redact.text(m.replay), redact.text(m.toolLog),
+                        m.ttftMs, m.genMs, m.contextWindow)
+                }
+                val summary = dao.summary(chat.id)?.takeIf { messageChats[it.upToMessageId] == chat.id }
+                    ?.let { BackupSummary(it.upToMessageId, redact.text(it.text), it.createdAt) }
+                BackupChat(chat.id, redact.text(chat.title), chat.updatedAt, chat.pinned, messages,
+                    chat.leafId ?: messages.lastOrNull()?.id, chat.connectionId, chat.modelId,
+                    chat.assistantId, chat.archived, chat.folderId, chat.memoryMode, summary,
+                    attachments[null].orEmpty().map { it.export() })
+            }
+            val snapshot = db.memory().snapshot()
+            val excluded = snapshot.sources.filter { it.chatId in temporary }.map { it.identity }.toSet()
+            val memory = snapshot.copy(
+                entries = snapshot.entries.filterNot { it.identity in excluded }.map {
+                    it.copy(text = redact.text(it.text), topic = redact.text(it.topic))
+                },
+                sources = snapshot.sources.filterNot { it.identity in excluded }
+            )
+            val chatIds = chats.map { it.id }.toSet()
+            val ledger = db.ledger().all().filterNot { it.chatId in temporary }.map { entry ->
+                // Deleted branches still count towards spending. Never associate them with a reused message ID.
+                entry.copy(chatId = entry.chatId.takeIf { it in chatIds }.orEmpty(),
+                    messageId = entry.messageId?.takeIf { messageChats[it] == entry.chatId },
+                    modelId = redact.text(entry.modelId), usage = redact.text(entry.usage),
+                    priceSource = redact.text(entry.priceSource))
+            }
+            BackupRecords(chats, memory, accounts, BackupMetadata(
+                dao.folders().map { it.copy(name = redact.text(it.name)) },
+                dao.tags().map { it.copy(name = redact.text(it.name)) }, dao.links(), ledger
+            ))
+        }
+    }
+
+    suspend fun restore(openInput: () -> InputStream): Restored = restore(null, openInput)
+
+    suspend fun restore(password: CharArray?, openInput: () -> InputStream): Restored = withContext(Dispatchers.IO) {
+        val staging = File(media.directory.parentFile, "restore-" + UUID.randomUUID())
+        check(staging.mkdir())
         try {
-            var manifest: BackupManifest? = null
-            var chats: List<BackupChat> = emptyList()
-            var memory: MemorySnapshot? = null
-            var book: ProfileBook? = null
-            ZipInputStream(openInput().buffered()).use { zip ->
-                while (true) {
-                    val entry = zip.nextEntry ?: break
-                    val name = entry.name
-                    when {
-                        name == "manifest.json" -> manifest = json.decodeFromString(zip.readBytes().decodeToString())
-                        name == "chats.json" -> chats = json.decodeFromString(zip.readBytes().decodeToString())
-                        name == "memory.json" -> memory = json.decodeFromString(zip.readBytes().decodeToString())
-                        // Copies made before 0.6 hold several connections: the same migration as stored settings applies.
-                        name == "settings.json" -> book = runCatching { dev.kento.data.settings.decodeBook(zip.readBytes().decodeToString()) }.getOrNull()
-                        name.startsWith("media/") -> {
-                            // Only plain UUID names: a crafted "media/../x" must not escape the staging folder.
-                            val id = runCatching { UUID.fromString(name.removePrefix("media/")).toString() }.getOrNull() ?: continue
-                            File(staging, id).outputStream().use { zip.copyTo(it) }
+            val archive = File(staging, "archive.zip")
+            openInput().use { source ->
+                archive.outputStream().buffered().use { destination -> BackupEnvelope.decode(source, destination, password) }
+            }
+            // The final authentication tag, ZIP integrity, limits and every reference are checked before mutation.
+            val records = BackupZip.read(archive, staging)
+            archive.delete()
+            val current = settings.profiles.first()
+            check(!settings.unreadable.value)
+            val profiles = records.book?.let { importProfiles(current, it) }
+            val chats = profiles?.let { records.chats.map(it::chat) } ?: records.chats
+            val moved = mutableListOf<File>()
+            withContext(NonCancellable) {
+                try {
+                    db.withTransaction {
+                        val result = db.backup().restore(chats) { file, id ->
+                            val source = File(staging, file.id)
+                            val target = File(media.directory, id)
+                            if (source.isFile) {
+                                check(!target.exists() && source.renameTo(target))
+                                moved += target
+                                true
+                            } else false
                         }
+                        val extra = records.metadata
+                        val folders = chats.filter { it.id in result.addedChats }.mapNotNull { it.folderId }.toSet()
+                        val links = extra.links.filter { it.chatId in result.addedChats }
+                        val tags = links.map { it.tagId }.toSet()
+                        db.chats().restoreLabels(extra.folders.filter { it.id in folders },
+                            extra.tags.filter { it.id in tags }, links)
+                        val ledger = extra.ledger.filter { it.chatId.isBlank() || it.chatId in result.addedChats }.map {
+                            it.copy(connectionId = profiles?.connection(it.connectionId) ?: it.connectionId,
+                                messageId = it.messageId?.let(result.messageIds::getValue))
+                        }
+                        db.ledger().addAll(ledger)
+                        records.memory?.let { restoreMemory(it, result) }
+                        if (profiles != null && profiles.book != current) {
+                            check(!settings.unreadable.value)
+                            settings.updateBook {
+                                check(it == current) // Do not clobber concurrent edits or a just-entered key.
+                                profiles.book
+                            }
+                        }
+                        result.restored
                     }
+                } catch (failure: Throwable) {
+                    moved.forEach { it.delete() }
+                    throw failure
                 }
             }
-            require(manifest?.format == 1) { tr("Это не резервная копия Kento") }
-            val result = db.backup().restore(chats) { file ->
-                val staged = File(staging, file.id)
-                val target = File(media.directory, file.id)
-                staged.isFile && (target.isFile || staged.renameTo(target) || runCatching { staged.copyTo(target, true) }.isSuccess)
-            }
-            // Dossier links follow messages whose IDs had to change.
-            memory?.let { snapshot ->
-                db.memory().restore(snapshot.copy(sources = snapshot.sources.map { it.copy(messageId = result.messageIds[it.messageId] ?: it.messageId) }))
-            }
-            book?.let { incoming -> settings.updateBook { current -> merge(current, incoming) } }
-            media.recover()
-            result.restored
-        } finally {
-            staging.deleteRecursively()
-        }
+        } finally { staging.deleteRecursively() }
     }
 
-    private suspend fun kotlinx.coroutines.flow.Flow<ProfileBook>.firstOrNullSafe() =
-        runCatching { this.first() }.getOrNull()
+    private suspend fun restoreMemory(snapshot: MemorySnapshot, result: BackupDao.Result) {
+        val local = db.memory().snapshot().entries.associateBy { it.identity }
+        val entries = snapshot.entries.map { local[it.identity] ?: it }
+        val sources = snapshot.sources.mapNotNull { source ->
+            val id = result.messageIds[source.messageId] ?: return@mapNotNull null
+            source.copy(messageId = id)
+        }
+        db.memory().restore(MemorySnapshot(1, entries, sources))
+    }
 
-    internal companion object {
-        fun withoutSecrets(book: ProfileBook) = book.copy(
-            profiles = book.profiles.map { it.copy(apiKey = "") },
-            web = book.web.copy(tavilyKey = "", braveKey = "", serperKey = "", exaKey = ""),
-            images = book.images.copy(apiKey = ""), speech = book.speech.copy(apiKey = ""))
+    companion object {
+        internal fun withoutSecrets(book: ProfileBook) = BackupRedactor(book).settings(book)
+        internal fun merge(current: ProfileBook, incoming: ProfileBook) = importProfiles(current, incoming).book
 
-        /**
-         * A device that is already set up keeps its connection (key, models, prompts); a fresh one takes the copy's
-         * prompts, models and sampling, still without a key. The rest of the settings come from the copy, again
-         * keeping any key typed on this device.
-         */
-        fun merge(current: ProfileBook, incoming: ProfileBook): ProfileBook {
-            val here = current.active
-            val fresh = here.apiKey.isBlank() && here.model.isBlank()
-            val chat = if (fresh) incoming.active.copy(apiKey = here.apiKey, catalog = here.catalog, catalogLoaded = here.catalogLoaded,
-                catalogVersion = here.catalogVersion, catalogAt = here.catalogAt) else here
-            val web = incoming.web.copy(tavilyKey = current.web.tavilyKey, braveKey = current.web.braveKey,
-                serperKey = current.web.serperKey, exaKey = current.web.exaKey)
-            val images = if (current.images.configured) current.images else incoming.images.copy(apiKey = current.images.apiKey)
-            return current.copy(profiles = listOf(chat), activeId = chat.id, web = web, memory = incoming.memory, bubble = incoming.bubble,
-                images = images, speech = if (current.speech.configured) current.speech else incoming.speech)
+        /** Run once on process startup, before any new restore can start. */
+        fun clearInterrupted(media: LocalMedia) {
+            media.directory.parentFile?.listFiles()?.filter {
+                it.isDirectory && it.name.startsWith("restore-") && plainId(it.name.removePrefix("restore-"))
+            }?.forEach { it.deleteRecursively() }
         }
     }
 }

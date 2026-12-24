@@ -1,0 +1,4 @@
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:minWidth="215dp" android:minHeight="62dp" android:minResizeWidth="215dp"
+    android:resizeMode="horizontal" android:initialLayout="@layout/kento_widget"
+    android:updatePeriodMillis="0" android:widgetCategory="home_screen" />

@@ -22,6 +22,7 @@ import java.math.RoundingMode
 
 /** "$0.0123": small sums keep three significant digits, larger ones cents. */
 internal fun money(value: Double, currency: String = "USD"): String {
+    if (!value.isFinite()) return "—"
     val number = when {
         value == 0.0 -> "0"
         value < 1 -> BigDecimal.valueOf(value).round(MathContext(3, RoundingMode.HALF_UP)).stripTrailingZeros().toPlainString()
@@ -55,7 +56,7 @@ internal fun SpendingSheet(vm: ChatViewModel, chat: String, dismiss: () -> Unit)
             // Without any price there is no honest sum of money: the tokens are the figure then.
             val noPrices = total.requests > 0 && total.unpriced == total.requests
             Text(if (noPrices) tr("{0} токенов", count(total.input + total.output))
-                else (if (total.precise || total.requests == 0) "" else "≈ ") + money(total.cost),
+                else if (total.requests == 0) money(0.0) else total.shownCost(),
                 Modifier.padding(top = 4.dp), color = Paper, fontSize = 38.sp, fontWeight = FontWeight.Medium, letterSpacing = (-.6).sp)
             Text(when {
                 total.requests == 0 -> tr("В этом чате ещё не было запросов")
@@ -81,7 +82,7 @@ internal fun SpendingSheet(vm: ChatViewModel, chat: String, dismiss: () -> Unit)
                     ChoiceGroup {
                         models.entries.sortedByDescending { it.value.cost }.forEachIndexed { index, (model, usage) ->
                             if (index > 0) ChoiceDivider()
-                            Figure(model, (if (usage.precise) "" else "≈ ") + money(usage.cost))
+                            Figure(model, usage.shownCost())
                         }
                     }
                 }
@@ -90,11 +91,10 @@ internal fun SpendingSheet(vm: ChatViewModel, chat: String, dismiss: () -> Unit)
             ChoiceGroup {
                 val known = balance
                 fun shown(b: Balance?) = when { known == null -> "…"; b != null -> money(b.amount, b.currency); else -> tr("не получен") }
-                Figure("Refuseless", shown(known?.text), known?.text?.spent?.let { tr("этим ключом потрачено {0}", money(it)) }
-                    ?: tr("Проверьте ключ в настройках подключения").takeIf { known != null && known.text == null })
+                Figure(known?.textLabel ?: "…", shown(known?.text), known?.text?.spent?.let { tr("этим ключом потрачено {0}", money(it)) })
                 if (known?.imagesConfigured == true) {
                     ChoiceDivider()
-                    Figure("OpenUncensored", shown(known.images), tr("Проверьте ключ в настройках изображений").takeIf { known.images == null })
+                    Figure(known.imageLabel, shown(known.images))
                 }
             }
         }

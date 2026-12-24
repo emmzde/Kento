@@ -10,4 +10,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "Kento"
-include(":app", ":data", ":core:text", ":core:ui", ":feature:chat", ":feature:settings")
+include(":app", ":llm", ":data", ":core:text", ":core:ui", ":feature:chat", ":feature:settings")

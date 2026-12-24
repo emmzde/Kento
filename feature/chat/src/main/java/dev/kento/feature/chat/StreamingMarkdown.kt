@@ -6,13 +6,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import dev.kento.core.ui.Paper
 import dev.kento.core.ui.ReadingStyle
 
 /** Only completed lines can close a block. Scan new text once as the reply grows. */
-private class LiveBlocks {
+internal class LiveBlocks {
     val finished = mutableListOf<String>()
     var fence: String? = null
         private set
@@ -23,8 +22,26 @@ private class LiveBlocks {
     private var lineStart = 0
     private var scanned = 0
     private var blockStart = 0
+    private var previous: String? = null
+    private var origin = 0
 
-    fun advance(text: String) {
+    /** [text] is a progressively revealed slice of [upstream], starting at [start]. */
+    fun advance(text: String, upstream: String = text, start: Int = 0) {
+        // Smoothing reveals many frames of the same immutable reply. Check the visible prefix only
+        // when a new reply arrives. A moved research split or a rewind invalidates all offsets.
+        val old = previous
+        if (start != origin || text.length < scanned ||
+            old != null && old !== upstream && !text.regionMatches(0, old, start, scanned)) {
+            finished.clear()
+            fence = null
+            language = ""
+            tailStart = 0
+            lineStart = 0
+            scanned = 0
+            blockStart = 0
+        }
+        previous = upstream
+        origin = start
         while (scanned < text.length) {
             val newline = text.indexOf('\n', scanned)
             if (newline < 0) { scanned = text.length; break }
@@ -48,6 +65,7 @@ private class LiveBlocks {
             } else if (trimmed.trimEnd().let { it.length >= marker.length && it.all { ch -> ch == marker[0] } }) {
                 finish(text, newline)
                 fence = null
+                language = ""
                 blockStart = newline + 1
                 tailStart = blockStart
             }
@@ -64,9 +82,12 @@ private class LiveBlocks {
 }
 
 @Composable
-fun StreamingMarkdown(source: String) {
+fun StreamingMarkdown(source: String) = StreamingMarkdown(source, source)
+
+@Composable
+internal fun StreamingMarkdown(source: String, upstream: String, start: Int = 0) {
     val blocks = remember { LiveBlocks() }
-    blocks.advance(source)
+    blocks.advance(source, upstream, start)
     // When the text stops growing (the model went to search, or is thinking) the faded tail settles to full ink
     // instead of hanging half transparent.
     var settled by remember { mutableStateOf(false) }
@@ -82,8 +103,8 @@ fun StreamingMarkdown(source: String) {
             val shown = unclosedMath(tail)?.let { tail.substring(0, it).trimEnd() } ?: tail
             // The paragraph being written is formatted at once: bold, links and list marks never flash by raw.
             if (shown.isNotEmpty()) {
-                if (looksPlain(shown)) Text(fading(shown, strength = fade), color = Paper, style = ReadingStyle)
-                else Markdown(closeInline(shown))
+                if (looksPlain(shown)) FadingTail(shown, fade)
+                else Markdown(closeInline(shown), cacheResult = false)
             }
         }
     }
@@ -94,21 +115,35 @@ private fun looksPlain(text: String) = text.none { it in "*_`[#|>~" } && !text.t
     it.startsWith("- ") || it.startsWith("+ ") || it.firstOrNull()?.isDigit() == true && it.contains(". ")
 }
 
+private val incompleteLink = Regex("""\[([^\]]*)\]\([^)]*$""")
+
 /**
  * Closes what a half-written paragraph has opened, so it renders formatted: an odd `**`, `__`, `*` or backtick gets
  * its partner at the end, and a link whose address is still arriving shows as its text.
  */
 internal fun closeInline(text: String): String {
     var out = text
-    val link = Regex("""\[([^\]]*)\]\([^)]*$""").find(out)
+    val link = if ("](" in out) incompleteLink.find(out) else null
     if (link != null) out = out.substring(0, link.range.first) + link.groupValues[1]
     val openBracket = out.lastIndexOf('[')
     if (openBracket >= 0 && out.indexOf(']', openBracket) < 0) out = out.removeRange(openBracket, openBracket + 1)
-    fun odd(mark: String) = Regex(Regex.escape(mark)).findAll(out).count() % 2 == 1
-    if (out.count { it == '`' } % 2 == 1) out += "`"
-    if (odd("**")) out = out.trimEnd() + "**"
-    if (odd("__")) out = out.trimEnd() + "__"
-    if (out.replace("**", "").count { it == '*' } % 2 == 1) out = out.trimEnd() + "*"
+    // Count non-overlapping pairs and singles in one pass, without per-frame regex compilation.
+    var code = false
+    var bold = false
+    var underline = false
+    var italic = false
+    var i = 0
+    while (i < out.length) {
+        when (out[i++]) {
+            '`' -> code = !code
+            '*' -> if (out.getOrNull(i) == '*') { bold = !bold; i++ } else italic = !italic
+            '_' -> if (out.getOrNull(i) == '_') { underline = !underline; i++ }
+        }
+    }
+    if (code) out += "`"
+    if (bold) out = out.trimEnd() + "**"
+    if (underline) out = out.trimEnd() + "__"
+    if (italic) out = out.trimEnd() + "*"
     return out
 }
 
@@ -125,16 +160,33 @@ internal fun unclosedMath(tail: String): Int? {
     return null
 }
 
-/** The newest characters arrive faded and settle to full ink as more text lands after them. */
-private fun fading(text: String, span: Int = 18, strength: Float = 1f) = buildAnnotatedString {
-    val clusters = android.icu.text.BreakIterator.getCharacterInstance().apply { setText(text) }
+/** The 420 ms settling animation changes colours, not grapheme boundaries. */
+@Composable
+private fun FadingTail(text: String, strength: Float) {
+    val clusters = remember { android.icu.text.BreakIterator.getCharacterInstance() }
+    val span = 18
     val start = (text.length - span).coerceAtLeast(0)
-    var index = if (clusters.isBoundary(start)) start else clusters.preceding(start)
-    append(text, 0, index)
-    while (index < text.length) {
-        val next = clusters.following(index)
-        val alpha = 1f - .85f * strength * (next - start) / (span + 1).toFloat()
-        withStyle(SpanStyle(color = Paper.copy(alpha = alpha))) { append(text, index, next) }
-        index = next
+    val boundaries = remember(text) {
+        clusters.setText(text)
+        // At most span code units plus the cluster crossing the fade boundary.
+        val result = IntArray(span + 2)
+        var index = if (clusters.isBoundary(start)) start else clusters.preceding(start)
+        result[0] = index
+        var count = 1
+        while (index < text.length) {
+            index = clusters.following(index)
+            result[count++] = index
+        }
+        result
     }
+    val styled = buildAnnotatedString {
+        append(text)
+        for (i in 1 until boundaries.size) {
+            val end = boundaries[i]
+            if (end == 0) break
+            val alpha = 1f - .85f * strength * (end - start) / (span + 1).toFloat()
+            addStyle(SpanStyle(color = Paper.copy(alpha = alpha)), boundaries[i - 1], end)
+        }
+    }
+    Text(styled, color = Paper, style = ReadingStyle)
 }

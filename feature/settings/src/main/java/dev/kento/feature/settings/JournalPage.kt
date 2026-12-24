@@ -30,6 +30,7 @@ internal fun JournalPage() {
     Spacer(Modifier.height(4.dp))
     Hint(tr("Ошибки ответов, поиска, изображений и падения приложения. Журнал хранится только на телефоне, ") +
         tr("API-ключи в него не попадают."))
+    ReportIssue()
     val body = text
     if (body == null) return
     if (body.isBlank()) {

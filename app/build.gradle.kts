@@ -8,6 +8,8 @@ plugins {
 // Release signing lives outside the repository: KENTO_KEYSTORE or ~/.kento/keystore.properties
 // (storeFile, storePassword, keyAlias, keyPassword). Without it the release build stays unsigned.
 val releaseKeys = Properties().apply {
+    // Test-only invocations and CI can avoid opening local signing properties altogether.
+    if (providers.gradleProperty("kento.skipSigning").orNull == "true") return@apply
     val file = System.getenv("KENTO_KEYSTORE")?.let(::File) ?: File(System.getProperty("user.home"), ".kento/keystore.properties")
     if (file.isFile) file.inputStream().use { load(it) }
 }
@@ -20,8 +22,8 @@ android {
         minSdk = 26
         applicationId = "dev.kento.app"
         targetSdk = 36
-        versionCode = 11
-        versionName = "0.6.0"
+        versionCode = 12
+        versionName = "1.0.0"
         testInstrumentationRunner = "dev.kento.app.KentoTestRunner"
     }
     packaging {
@@ -59,6 +61,14 @@ android {
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfigs.findByName("release")?.let { signingConfig = it }
         }
+        // Distribution rehearsal: same ARM variants, shrinker, profile and release dependencies
+        // as the real app. Never replaces normal Kento, debug QA or their on-device data.
+        create("trial") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".trial"
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += "release"
+        }
         create("preview") {
             initWith(getByName("release"))
             // The preview build is what Kento.cmd installs on the x86_64 emulator; it also runs on 64-bit phones.
@@ -76,12 +86,12 @@ kotlin { jvmToolchain(17) }
 dependencies {
     implementation(project(":core:text"))
     androidTestImplementation(platform(libs.compose.bom))
-    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
-    androidTestImplementation("androidx.test:runner:1.6.2")
-    androidTestImplementation("androidx.test.uiautomator:uiautomator:2.3.0")
+    androidTestImplementation(libs.compose.test)
+    androidTestImplementation(libs.test.runner)
+    androidTestImplementation(libs.test.uiautomator)
     androidTestImplementation(libs.mockwebserver)
-    androidTestImplementation("androidx.work:work-runtime-ktx:2.10.5")
-    androidTestImplementation("com.squareup.okhttp3:okhttp-tls:4.12.0")
+    implementation(libs.work)
+    androidTestImplementation(libs.okhttpTls)
     implementation(project(":core:ui"))
     implementation(project(":data"))
     implementation(libs.activity)

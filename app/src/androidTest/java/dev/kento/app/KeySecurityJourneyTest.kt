@@ -53,7 +53,7 @@ class KeySecurityJourneyTest {
             ui.onNodeWithContentDescription("Сообщение").performTextInput(prompt)
             ui.onNodeWithContentDescription("Отправить").performClick()
             ui.waitUntil(10_000) {
-                ui.onAllNodesWithText("Проверь API-ключ (HTTP 401)", substring = true).fetchSemanticsNodes().isNotEmpty()
+                ui.onAllNodesWithText("Проверьте API-ключ (HTTP 401)", substring = true).fetchSemanticsNodes().isNotEmpty()
             }
             ui.onNodeWithText(key, substring = true).assertDoesNotExist()
             val request = checkNotNull(server.takeRequest(2, TimeUnit.SECONDS))
@@ -64,7 +64,7 @@ class KeySecurityJourneyTest {
                 val reply = app.db.recent(chat, 1).first().single()
                 assertEquals("failed", reply.state)
                 // The provider's explanation is shown, with the echoed key cut out.
-                assertTrue(reply.issue, reply.issue.startsWith("Проверь API-ключ (HTTP 401)"))
+                assertTrue(reply.issue, reply.issue.startsWith("Проверьте API-ключ (HTTP 401)"))
                 assertFalse("API key in the error text", reply.issue.contains(key))
                 val export = "key-security-export-fixture"
                 val message = app.db.start(export, "Export security check", model)

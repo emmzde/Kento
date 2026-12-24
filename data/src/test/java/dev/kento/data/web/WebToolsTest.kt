@@ -37,6 +37,9 @@ class WebToolsTest {
         assertEquals("2026-11-17", publishedDate("3 days ago", today))
         assertEquals("2025-03-02", publishedDate("Mar 2, 2025", today))
         assertNull(publishedDate(null, today))
+        // A site can put anything into its date: an absurd age stays text instead of failing the whole search.
+        assertEquals("99999999999999999999 days ago", publishedDate("99999999999999999999 days ago", today))
+        assertEquals("1000000000 years ago", publishedDate("1000000000 years ago", today))
     }
 
     @Test fun searchReturnsUrlAndPublishedForEveryResult() = runBlocking {

@@ -37,11 +37,11 @@ class DictationService : Service() {
                 voice.attach(this)
             } catch (_: SecurityException) {
                 voice.close()
-                voice.issue = tr("Android запретил доступ к микрофону. Проверь разрешения Kento.")
+                voice.issue = tr("Android запретил доступ к микрофону. Проверьте разрешения Kento.")
                 stopSelfResult(startId)
             } catch (_: IllegalStateException) {
                 voice.close()
-                voice.issue = tr("Android приостановил запуск диктовки. Включи микрофон в открытом чате.")
+                voice.issue = tr("Android приостановил запуск диктовки. Включите микрофон в открытом чате.")
                 stopSelfResult(startId)
             }
         }

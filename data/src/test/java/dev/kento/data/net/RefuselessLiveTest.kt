@@ -32,9 +32,12 @@ import java.time.ZonedDateTime
  * `$env:KENTO_LIVE='1'; .\gradlew.bat :data:testDebugUnitTest --tests '*RefuselessLiveTest*'`.
  */
 class RefuselessLiveTest {
-    private val key = System.getenv("REFUSELESS_API_KEY")?.takeIf(String::isNotBlank) ?: listOf(File(".env"), File("../.env"))
-        .firstOrNull(File::exists)?.readLines()?.firstOrNull { it.startsWith("REFUSELESS_API_KEY=") }
-        ?.substringAfter('=')?.trim()?.split(Regex("\\s+"))?.firstOrNull()
+    // Constructing a skipped JUnit test must never load an account credential.
+    private val key by lazy {
+        System.getenv("REFUSELESS_API_KEY")?.takeIf(String::isNotBlank) ?: listOf(File(".env"), File("../.env"))
+            .firstOrNull(File::exists)?.readLines()?.firstOrNull { it.startsWith("REFUSELESS_API_KEY=") }
+            ?.substringAfter('=')?.trim()?.split(Regex("\\s+"))?.firstOrNull()
+    }
 
     private val noWeb = object : SearchAccess {
         override suspend fun search(settings: WebSettings, query: String) = emptyList<SearchHit>()

@@ -24,7 +24,7 @@ class I18nTest {
         val call = Regex("""\btr\("((?:[^"\\]|\\.)*)"""")
         val missing = mutableSetOf<String>()
         // Hidden folders (VCS, IDE, nested worktrees) and build outputs are not this source tree.
-        root.walkTopDown().onEnter { !it.name.startsWith(".") && it.name != "build" }
+        root.walkTopDown().onEnter { !it.name.startsWith(".") && it.name != "build" && it != File(root, "qa") }
             .filter { it.extension == "kt" && "${File.separator}src${File.separator}main${File.separator}" in it.path }
             .forEach { file ->
                 call.findAll(file.readText()).forEach { match ->
@@ -44,8 +44,8 @@ class I18nTest {
         val root = generateSequence(File("").absoluteFile) { it.parentFile }.first { File(it, "settings.gradle.kts").isFile }
         val literal = Regex(""""((?:[^"\\\n]|\\.)*)"""")
         val strings = mutableSetOf<String>()
-        root.walkTopDown().onEnter { !it.name.startsWith(".") && it.name != "build" }
-            .filter { it.extension == "kt" && it.name != "English.kt" && "${File.separator}src${File.separator}main${File.separator}" in it.path }
+        root.walkTopDown().onEnter { !it.name.startsWith(".") && it.name != "build" && it != File(root, "qa") }
+            .filter { it.extension == "kt" && !it.name.startsWith("English") && "${File.separator}src${File.separator}main${File.separator}" in it.path }
             .forEach { file ->
                 literal.findAll(file.readText()).forEach { match ->
                     strings += match.groupValues[1].replace("\\\"", "\"").replace("\\n", "\n").replace("\\$", "$").replace("\\\\", "\\")

@@ -1,8 +1,10 @@
 package dev.kento.app
 
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.core.app.ApplicationProvider
+import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -13,6 +15,79 @@ import java.util.UUID
 /** The full chat list: select several chats and delete them in one go, with a confirmation and a cancel. */
 class RecentsSelectionTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
+
+    // Semantics alone cannot detect a stale RenderEffect. Measure the sharpest horizontal
+    // edge of the greeting, away from the status bar, navigation buttons and menu footer.
+    private fun greetingContrast(): Int {
+        val shot = checkNotNull(InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot())
+        try {
+            val row = IntArray(shot.width / 2)
+            var contrast = 0
+            for (y in shot.height * 2 / 5 until shot.height * 3 / 5) {
+                shot.getPixels(row, 0, row.size, shot.width / 4, y, row.size, 1)
+                for (x in 1 until row.size) {
+                    contrast = maxOf(contrast, kotlin.math.abs((row[x] and 255) - (row[x - 1] and 255)))
+                }
+            }
+            return contrast
+        } finally { shot.recycle() }
+    }
+
+    private fun sharpChat(): Int {
+        ui.waitUntil(10_000) { ui.onAllNodesWithText("Чем занимаетесь?").fetchSemanticsNodes().isNotEmpty() }
+        ui.waitForIdle()
+        var baseline = 0
+        ui.waitUntil(2_000) {
+            baseline = greetingContrast()
+            baseline > 100
+        }
+        return baseline
+    }
+
+    private fun assertSharpFrame(baseline: Int) {
+        // The gesture or test clock is held still. Let the device compositor present that frame.
+        ui.waitForIdle()
+        ui.waitUntil(2_000) { greetingContrast() > baseline / 2 }
+    }
+
+    @Test fun homeRestoresSharpChatWhileTheMenuIsStillFading() {
+        val sharp = sharpChat()
+        ui.onNodeWithContentDescription("История чатов").performClick()
+        ui.onNodeWithContentDescription("Настройки").performClick()
+        ui.onNodeWithContentDescription("Назад").performClick()
+        ui.onNodeWithText("Главная").assertIsDisplayed()
+        ui.mainClock.autoAdvance = false
+        try {
+            ui.onNodeWithText("Главная").performClick()
+            repeat(12) { ui.mainClock.advanceTimeByFrame() }
+            ui.onNodeWithText("Главная").assertExists()
+            assertSharpFrame(sharp)
+        } finally {
+            ui.mainClock.autoAdvance = true
+        }
+        ui.onNodeWithContentDescription("История чатов").assertIsDisplayed()
+    }
+
+    @Test fun chatIsSharpBeforeTheHistorySwipeEndsEvenAfterReversing() {
+        val sharp = sharpChat()
+        ui.onNodeWithContentDescription("История чатов").performClick()
+        ui.onNodeWithText("Главная").assertIsDisplayed()
+        ui.onRoot().performTouchInput {
+            down(Offset(width * .95f, centerY))
+            moveTo(Offset(width * .06f, centerY), 200)
+        }
+        try {
+            assertSharpFrame(sharp)
+            ui.onRoot().performTouchInput {
+                moveTo(Offset(width * .85f, centerY), 80)
+                moveTo(Offset(width * .06f, centerY), 80)
+            }
+            assertSharpFrame(sharp)
+        } finally {
+            ui.onRoot().performTouchInput { up() }
+        }
+        ui.onNodeWithContentDescription("История чатов").assertIsDisplayed()
+    }
 
     @Test fun selectsSeveralChatsAndDeletesThemTogether() {
         val app = ApplicationProvider.getApplicationContext<TestApp>()

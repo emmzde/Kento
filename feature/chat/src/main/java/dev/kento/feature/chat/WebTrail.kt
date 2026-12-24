@@ -35,6 +35,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.net.toUri
 import dev.kento.core.ui.*
 import dev.kento.data.web.Favicons
 import dev.kento.data.web.Trail
@@ -88,7 +89,8 @@ private fun sitesLabel(n: Int) = if (n == 1) tr("Поиск на одном са
 @Composable
 internal fun SearchLine(trail: Trail, searching: Boolean, skip: (() -> Unit)?, open: () -> Unit) {
     val sites = trail.sites
-    val label = if (sites.isEmpty() && searching) tr("Поиск по запросу «{0}»", trail.queries.lastOrNull().orEmpty())
+    val label = if (trail.stage.isNotBlank() && searching) trail.stage
+        else if (sites.isEmpty() && searching) tr("Поиск по запросу «{0}»", trail.queries.lastOrNull().orEmpty())
         else sitesLabel(sites.size)
     var skipped by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().clip(CircleShape).clickable(enabled = trail.visits.isNotEmpty(), role = Role.Button, onClick = open)
@@ -155,7 +157,11 @@ internal fun SourcesSheet(trail: Trail, dismiss: () -> Unit) {
                 Modifier.padding(top = 2.dp, bottom = 8.dp), color = Muted, fontSize = 13.5.sp)
         }
         LazyColumn(Modifier.fillMaxWidth().heightIn(max = 560.dp), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp)) {
-            fun open(url: String) { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))) } }
+            fun open(url: String) { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, url.toUri())) } }
+            if (trail.plan.isNotEmpty()) {
+                item { SectionLabel(tr("План исследования")) }
+                items(trail.plan) { query -> Text(query, Modifier.padding(horizontal = 10.dp, vertical = 6.dp), color = Paper) }
+            }
             if (read.isNotEmpty()) {
                 item { SectionLabel(tr("Прочитано")) }
                 items(read, key = { "r" + it.url }) { VisitRow(it, true) { open(it.url) } }
@@ -181,7 +187,7 @@ internal fun SourcesSheet(trail: Trail, dismiss: () -> Unit) {
 @Composable
 private fun VisitRow(visit: Visit, read: Boolean, open: () -> Unit) {
     val path = remember(visit.url) {
-        android.net.Uri.parse(visit.url).let { uri -> visit.host + (uri.path?.takeIf { it.length > 1 }?.trimEnd('/') ?: "") }
+        visit.url.toUri().let { uri -> visit.host + (uri.path?.takeIf { it.length > 1 }?.trimEnd('/') ?: "") }
     }
     Row(Modifier.fillMaxWidth().clip(dev.kento.core.ui.GroupShape).clickable(role = Role.Button, onClick = open)
         .padding(horizontal = 10.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {

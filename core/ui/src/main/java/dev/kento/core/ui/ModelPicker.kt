@@ -18,7 +18,7 @@ import androidx.activity.compose.BackHandler
 enum class PickerPage { Models, Effort, Catalog }
 
 /**
- * The reasoning levels Refuseless publishes for the selected model ([levels], from "off" to "max") and the one it
+ * The reasoning levels the catalogue publishes for the selected model ([levels], from "off" to "max") and the one it
  * would use if the request named none ([defaultLevel]). Kento always sends a level, so there is no "auto" choice.
  */
 class Reasoning(val levels: List<String> = emptyList(), val defaultLevel: String? = null) {
@@ -30,8 +30,9 @@ class Reasoning(val levels: List<String> = emptyList(), val defaultLevel: String
 fun ModelPicker(
     model: String, ids: List<String>, effort: String, reasoning: Reasoning,
     dismiss: () -> Unit, pickModel: (String) -> Unit, pickEffort: (String) -> Unit,
-    forMemory: Boolean = false, names: Map<String, String> = emptyMap(), details: Map<String, String> = emptyMap(),
-    start: PickerPage = PickerPage.Models
+    names: Map<String, String> = emptyMap(), details: Map<String, String> = emptyMap(),
+    start: PickerPage = PickerPage.Models,
+    onAllModels: (() -> Unit)? = null, extra: (@Composable () -> Unit)? = null
 ) {
     var page by rememberSaveable(start) { mutableStateOf(start) }
     val back = { if (page == start) dismiss() else page = start }
@@ -48,7 +49,7 @@ fun ModelPicker(
                     ToolButton(if (nested) Glyph.Back else Glyph.Close, if (nested) tr("Назад") else tr("Закрыть"), back)
                 }
                 Text(when (page) {
-                    PickerPage.Models -> if (forMemory) tr("Модель для памяти") else tr("Выбор модели")
+                    PickerPage.Models -> tr("Выбор модели")
                     PickerPage.Effort -> tr("Рассуждения")
                     PickerPage.Catalog -> tr("Другие модели")
                 }, Modifier.align(Alignment.Center), color = Paper, fontSize = 17.sp)
@@ -68,13 +69,13 @@ fun ModelPicker(
                                     OptionRow(name, id == model, subtitle) { pickModel(id) }
                                 }
                             }
-                            if (!forMemory && reasoning.any) ChoiceGroup {
+                            if (reasoning.any) ChoiceGroup {
                                 NavigationRow(tr("Рассуждения"), reasoningLabel(effort, reasoning)) { page = PickerPage.Effort }
                             }
-                            ChoiceGroup { NavigationRow(tr("Другие модели")) { page = PickerPage.Catalog } }
-                            if (forMemory && model.isNotEmpty()) {
-                                TextButton(onClick = { pickModel("") }) { Text(tr("Снять выбор")) }
-                            }
+                            ChoiceGroup { NavigationRow(tr("Другие модели")) {
+                                if (onAllModels != null) onAllModels() else page = PickerPage.Catalog
+                            } }
+                            extra?.invoke()
                         }
                         PickerPage.Effort -> ReasoningPage(effort, reasoning, pickEffort)
                         PickerPage.Catalog -> Unit
@@ -101,6 +102,6 @@ private fun ReasoningPage(effort: String, reasoning: Reasoning, pickEffort: (Str
             OptionRow(effortName(id), id == effort, subtitle) { pickEffort(id) }
         }
     }
-    Hint(tr("Уровни, которые Refuseless публикует для этой модели. Выбор запоминается для каждой модели; ") +
+    Hint(tr("Уровни рассуждений этой модели. Выбор запоминается для каждой модели; ") +
         tr("без выбора Kento просит высокий уровень. Рассуждения оплачиваются как ответ."))
 }

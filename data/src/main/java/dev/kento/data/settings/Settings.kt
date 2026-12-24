@@ -3,10 +3,14 @@ package dev.kento.data.settings
 import dev.kento.core.text.tr
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
+import dev.kento.llm.Compatibility
+import dev.kento.llm.ConnectionProxy
+import dev.kento.data.db.SpendingLimits
+import dev.kento.data.tools.ToolSettings
 
-/** The only text provider: chat, memory, titles and search all run on Refuseless. */
+/** Default endpoints retained for books written before connections were selectable. */
 const val REFUSELESS_URL = "https://api.refuseless.com/v1"
-/** The only image provider. */
 const val OPENUNCENSORED_URL = "https://api.openuncensored.com/v1"
 
 /** Reasoning levels Refuseless accepts, from none to the deepest; any other value is rejected with 400. */
@@ -31,11 +35,11 @@ val HISTORY_CHOICES = listOf(50_000, 100_000, 200_000)
 /** After a compression this share of [Settings.historyTokens] stays word for word: 100K folds down to 50K. */
 const val HISTORY_KEEP = 0.5
 /** Bumped when the catalogue parser learns new fields; older saved catalogues are fetched again once. */
-const val CATALOG_VERSION = 4
+const val CATALOG_VERSION = 5
 /** Prices change (weekly sale days); a catalogue older than this is fetched again quietly. */
 const val CATALOG_MAX_AGE_MS = 24L * 60 * 60 * 1000
-/** The format of [ProfileBook]: 2 is the single Refuseless connection. Older books are migrated by [decodeBook]. */
-const val BOOK_VERSION = 2
+/** v3 stores account-scoped catalogues and explicit model roles. */
+const val BOOK_VERSION = 3
 /**
  * Background work (titles, facts, chat summaries) when the user picked no model: abliterated weights that accept
  * reasoning "off", $0.12 / $0.45 per 1M. The standard-weight deepseek-v4.1-flash-fast is 12 times cheaper but keeps
@@ -57,11 +61,14 @@ data class Sampling(
     val seed: Long? = null
 ) {
     fun isDefault() = this == Sampling()
+    /** The typed answer limit; a number past what the field holds means "as long as possible", not one token. */
+    fun withMaxTokens(value: Long?) = copy(maxTokens = value?.coerceIn(1L, Int.MAX_VALUE.toLong())?.toInt())
 }
 
 /** Rates above [threshold] prompt tokens; they then apply to the whole request, output included. */
 @Serializable
-data class LongContext(val threshold: Long, val priceIn: Double, val priceCached: Double, val priceOut: Double)
+data class LongContext(val threshold: Long, val priceIn: Double, val priceCached: Double, val priceOut: Double,
+    val priceCacheWrite: Double? = null)
 
 /** One model of the Refuseless catalogue (`GET /v1/models`). */
 @Serializable
@@ -82,7 +89,17 @@ data class ModelOption(
     val priceCached: Double? = null,
     val discounted: Boolean = false,
     val longContext: LongContext? = null,
-    val available: Boolean = true
+    val available: Boolean = true,
+    val maxOutput: Int? = null,
+    val tools: Boolean? = null,
+    val supportedParameters: Set<String>? = null,
+    val pdf: Boolean? = null,
+    val source: String = "",
+    val sources: Map<String, String> = emptyMap(),
+    val priceCacheWrite: Double? = null,
+    val kind: String = "",
+    val forcedToolChoice: Boolean? = null,
+    val pricePerRequest: Double? = null
 ) {
     fun supportsThinking() = efforts.any { it != "off" }
 }
@@ -118,21 +135,50 @@ data class Settings(
      * Up to this the whole chat goes verbatim; past it the oldest part is folded into a summary (see [HISTORY_KEEP]).
      * Replaced the message count `historyLimit`, which a stored book still has and decoding ignores.
      */
-    val historyTokens: Int = HISTORY_TOKENS
+    val historyTokens: Int = HISTORY_TOKENS,
+    val provider: String = "refuseless",
+    val baseUrl: String = REFUSELESS_URL,
+    val compatibility: Compatibility = Compatibility(),
+    val proxy: ConnectionProxy? = null,
+    val logRequests: Boolean = false,
+    val needsReview: Boolean = false,
+    val overrides: Map<String, ModelOption> = emptyMap(),
+    val reserve: Map<String, List<ModelRef>> = emptyMap(),
+    val skillIds: Set<String> = emptySet(),
+    val disabledTools: Set<String> = emptySet(),
+    @Transient val fallbacks: List<Settings> = emptyList(),
+    @Transient val allSecrets: List<String> = emptyList(),
+    @Transient val tools: ToolSettings = ToolSettings(),
+    @Transient val backgroundConnection: Settings? = null
 ) {
-    /** Every request goes to Refuseless; the address is not a setting any more. */
-    val baseUrl: String get() = REFUSELESS_URL
+    val configured: Boolean get() = !needsReview && baseUrl.isNotBlank() && (apiKey.isNotBlank() || provider == "ollama" ||
+        (provider == "custom" || ConnectionPresets.get(provider).local) &&
+            (baseUrl.startsWith("http://") && dev.kento.data.net.validBase(baseUrl) || compatibility.authHeader == "none"))
 
     fun sampling(id: String = model) = sampling[id] ?: Sampling()
     fun withSampling(value: Sampling, id: String = model) =
         copy(sampling = if (value.isDefault()) sampling - id else sampling + (id to value))
 
-    fun modelIds() = (catalog.map { it.id } + listOf(model, memoryModel)).filter(String::isNotBlank).distinct()
-    fun option(id: String = model) = catalog.firstOrNull { it.id == id }
+    fun modelIds(role: String = "chat"): List<String> {
+        val supported = when (role) {
+            "image", "edit" -> setOf("image")
+            "voice", "tts", "speech" -> setOf("voice", "audio", "chat")
+            else -> setOf("chat")
+        }
+        val known = (catalog + overrides.values).filter { it.kind.isBlank() || it.kind in supported }.map { it.id }
+        val extra = if (role == "chat" || role == "background") listOf(model, memoryModel)
+            .filter { option(it)?.kind.orEmpty() in setOf("", "chat") } else emptyList()
+        return (known + extra).filter(String::isNotBlank).distinct()
+    }
+    fun option(id: String = model): ModelOption? = overrides[id] ?: catalog.firstOrNull { it.id == id }
 
     /** Levels the catalogue publishes for the model, in [EFFORT_ORDER]; never invented. */
-    fun levels(id: String = model): List<String> = option(id)?.efforts.orEmpty()
-        .map { if (it == "none") "off" else it }.filter { it in EFFORT_ORDER }.distinct().sortedBy(EFFORT_ORDER::indexOf)
+    fun levels(id: String = model): List<String> {
+        val order = if (provider == "refuseless") EFFORT_ORDER else
+            listOf("off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "on", "adaptive")
+        return option(id)?.efforts.orEmpty().map { if (it == "none") "off" else it }
+            .filter { it in order }.distinct().sortedBy(order::indexOf)
+    }
 
     /**
      * The level a chat request carries: the user's choice when the model offers it, else [CHAT_EFFORT], else the
@@ -153,8 +199,21 @@ data class Settings(
      * The output cap of a chat request at reasoning [level]: the user's own value from "Advanced" wins, else
      * [CHAT_MAX_TOKENS] for the level. A model without levels thinks at the provider's default "low".
      */
-    fun maxTokens(level: String? = effort(), id: String = model): Int =
-        sampling(id).maxTokens ?: CHAT_MAX_TOKENS[level] ?: CHAT_MAX_TOKENS.getValue("low")
+    fun maxTokens(level: String? = effort(), id: String = model): Int {
+        val info = option(id)
+        val preferred = sampling(id).maxTokens ?: CHAT_MAX_TOKENS[level] ?: CHAT_MAX_TOKENS.getValue("low")
+        val contextCap = info?.contextLength?.takeIf { it > 0 }?.let { window ->
+            // Keep space for input even when a tiny local model reports no output limit.
+            if (sampling(id).maxTokens == null) window / 2 else window - 1
+        } ?: Int.MAX_VALUE
+        return minOf(preferred, info?.maxOutput?.takeIf { it > 0 } ?: Int.MAX_VALUE, contextCap).coerceAtLeast(1)
+    }
+
+    fun historyBudget(reserved: Int): Int {
+        val window = option()?.contextLength?.takeIf { it > 0 } ?: return historyTokens.coerceAtLeast(0)
+        return (window.toLong() - maxTokens() - reserved.coerceAtLeast(0))
+            .coerceIn(0L, historyTokens.coerceAtLeast(0).toLong()).toInt()
+    }
 
     fun withEffort(level: String, id: String = model) = copy(efforts = efforts + (id to level))
 
@@ -164,7 +223,10 @@ data class Settings(
      * The model for background work: the user's choice, else the first of [BACKGROUND_MODELS] in the catalogue
      * (abliterated, so a frank chat is still read, and able to switch reasoning off), else the chat model.
      */
-    fun background(): String = memoryModel.ifBlank { BACKGROUND_MODELS.firstOrNull { option(it) != null } ?: model }
+    fun background(): String = backgroundConnection?.model ?: memoryModel.ifBlank {
+        if (provider == "refuseless") BACKGROUND_MODELS.firstOrNull { option(it) != null } ?: model else model
+    }
+    fun backgroundSettings(): Settings = backgroundConnection ?: copy(model = background())
 
     /** A catalogue to read again: never loaded, saved by an older parser, or older than a day (prices move). */
     fun catalogStale(now: Long = System.currentTimeMillis()) =
@@ -212,31 +274,35 @@ data class MemorySettings(
  * Empty means the phone's own recognizer and the offline Whisper model are used, as before.
  */
 @Serializable
-data class SpeechEndpoint(val baseUrl: String = "", val apiKey: String = "", val model: String = "") {
+data class SpeechEndpoint(val baseUrl: String = "", val apiKey: String = "", val model: String = "",
+    val proxy: ConnectionProxy? = null, val connectionId: String = "") {
     val configured get() = baseUrl.isNotBlank() && model.isNotBlank()
 }
 
-/** Pictures are created and edited through OpenUncensored only; the key is all there is to set. */
+/** Creation and editing may resolve to different accounts. */
 @Serializable
 data class ImageEndpoint(
     val apiKey: String = "",
     val catalog: List<dev.kento.data.net.ImageModel> = emptyList(),
     val generationModel: String = "",
-    val editModel: String = ""
+    val editModel: String = "",
+    val provider: String = "openuncensored",
+    val baseUrl: String = OPENUNCENSORED_URL,
+    val proxy: ConnectionProxy? = null,
+    val connectionId: String = ""
 ) {
-    val baseUrl: String get() = OPENUNCENSORED_URL
     val configured get() = apiKey.isNotBlank()
     /** The selected model for a request with [references] photos, or the first that accepts them. */
     fun option(references: Int): dev.kento.data.net.ImageModel? {
         val selected = if (references == 0) generationModel else editModel
         val options = catalog.filter { it.accepts(references) }
-        return options.find { it.id == selected } ?: options.firstOrNull()
+        return if (selected.isBlank()) options.firstOrNull() else options.find { it.id == selected }
     }
 }
 
 @Serializable
 data class ProfileBook(
-    /** Exactly one connection since [BOOK_VERSION] 2; the list is kept for the stored format and backups. */
+    /** An empty installation keeps an editable, unconfigured connection. */
     val profiles: List<Settings> = listOf(Settings()),
     val activeId: String = "initial",
     val web: WebSettings = WebSettings(),
@@ -245,21 +311,42 @@ data class ProfileBook(
     val bubble: String = "blue",
     val images: ImageEndpoint = ImageEndpoint(),
     val speech: SpeechEndpoint = SpeechEndpoint(),
-    val version: Int = BOOK_VERSION
+    val version: Int = BOOK_VERSION,
+    val roles: Map<String, ModelRef> = emptyMap(),
+    val limits: SpendingLimits = SpendingLimits(),
+    val privacy: PrivacySettings = PrivacySettings(),
+    val tools: ToolSettings = ToolSettings(),
+    val voice: VoiceOptions = VoiceOptions(),
+    val assistants: List<AssistantProfile> = emptyList(),
+    val activeAssistantId: String = "",
+    val prompts: List<PromptTemplate> = emptyList(),
+    val weeklyUpdates: Boolean = false
 ) {
-    val active get() = profiles.firstOrNull { it.id == activeId } ?: profiles.first()
-    fun replace(s: Settings) = copy(profiles = listOf(s), activeId = s.id)
+    val active get() = profiles.firstOrNull { it.id == activeId } ?: profiles.firstOrNull() ?: Settings()
+    fun replace(s: Settings) = put(s, select = true)
+    fun forRole(role: String): Settings? = resolveRole(role)
+    fun withRole(role: String, connectionId: String, modelId: String): ProfileBook =
+        assignRole(role, connectionId, modelId)
+    fun forChat(connectionId: String = "", modelId: String = "", assistantId: String = ""): Settings =
+        resolveChat(connectionId, modelId, assistantId)
+    fun backgroundSettings(): Settings = forRole("background") ?: active.backgroundSettings().copy(allSecrets = secrets())
+    fun imageEndpoint(edit: Boolean): ImageEndpoint = resolveImage(edit)
+    fun secrets(): List<String> = privateValues()
 }
 
 private fun usd(value: Double): String =
     "$" + java.math.BigDecimal.valueOf(value).round(java.math.MathContext(3)).stripTrailingZeros().toPlainString()
 
 /** One line per model for pickers: vision, reasoning, refusals kept, price per million tokens and availability. */
-fun Settings.modelDetails(): Map<String, String> = catalog.associate { m ->
+fun Settings.modelDetails(): Map<String, String> = (catalog + overrides.values).associate { m ->
     m.id to listOfNotNull(
         tr("фото").takeIf { m.vision == true },
         tr("рассуждения").takeIf { m.supportsThinking() },
+        tr("инструменты").takeIf { m.tools == true },
+        tr("выбор инструмента не гарантирован").takeIf { m.forcedToolChoice == false },
+        tr("не подтверждено").takeIf { m.tools == null && m.vision == null && m.source.isEmpty() },
         tr("с отказами").takeIf { !m.abliterated },
+        m.pricePerRequest?.takeIf { it > 0 }?.let { tr("{0} за запрос", usd(it)) },
         if (m.priceIn != null && m.priceOut != null) tr("{0} / {1} за 1M", usd(m.priceIn), usd(m.priceOut)) else null,
         tr("скидка").takeIf { m.discounted },
         tr("недоступна").takeIf { !m.available }

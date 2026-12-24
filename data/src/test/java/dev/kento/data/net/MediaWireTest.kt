@@ -27,7 +27,7 @@ class MediaWireTest {
         val single = object : ForwardingSource(bytes) {
             override fun read(sink: Buffer, byteCount: Long) = super.read(sink, minOf(1, byteCount))
         }
-        val deltas = buildList { SseReader(Json).read(single.buffer(), ::add) }
+        val deltas = readStream(single.buffer())
         assertEquals(fragments.joinToString(""), deltas.joinToString("") { it.text })
     }
 }

@@ -1,6 +1,5 @@
 package dev.kento.data.net
 
-import kotlinx.serialization.json.Json
 import okio.Buffer
 import org.junit.Assert.*
 import org.junit.Test
@@ -15,7 +14,7 @@ class SplitUtf8Test {
             buffer.writeUtf8("\"}}]}\n\n")
         }
         buffer.writeUtf8("data: [DONE]\n\n")
-        return buildList { SseReader(Json { ignoreUnknownKeys = true }).read(buffer, ::add) }
+        return readStream(buffer)
     }
 
     @Test fun cyrillicLetterSplitBetweenEventsIsJoined() {
@@ -49,7 +48,7 @@ class SplitUtf8Test {
             buffer.writeUtf8("\"}}]}\n\n")
         }
         buffer.writeUtf8("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n")
-        val deltas = buildList { SseReader(Json).read(buffer, ::add) }
+        val deltas = readStream(buffer)
         assertEquals("мысль", deltas.filter { it.thinking }.joinToString("") { it.text })
     }
 

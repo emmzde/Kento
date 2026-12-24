@@ -202,6 +202,42 @@ class MediaJourneyTest {
         assertEquals(2, parts.count { it.jsonObject.containsKey("image_url") })
     }
 
+    @Test fun cancellingDictationRestoresDraftAndSilenceDoesNotSendIt() {
+        configure(false)
+        instrument.uiAutomation.grantRuntimePermission(app.packageName, android.Manifest.permission.RECORD_AUDIO)
+        // Exercise the service startup race without recording audio or depending on a speech model.
+        ui.runOnIdle {
+            vm.input.value = "Черновик"
+            vm.voice.start()
+            vm.input.value = "Черновик и новая фраза"
+            vm.voice.cancel()
+            assertEquals("Черновик", vm.input.value)
+            assertFalse(vm.voice.listening)
+            vm.voice.start()
+            vm.voice.stop(send = true)
+        }
+        waitForText("Не удалось расслышать речь. Попробуйте ещё раз.")
+        assertEquals("Черновик", vm.input.value)
+        assertFalse(vm.sending.value)
+    }
+
+    @Test fun dictationSendsTheCompletedTextOnce() {
+        configure(false)
+        instrument.uiAutomation.grantRuntimePermission(app.packageName, android.Manifest.permission.RECORD_AUDIO)
+        server.enqueue(answer("Диктовка принята"))
+        ui.runOnIdle {
+            vm.input.value = "Начало"
+            vm.voice.start()
+            vm.input.value = "Начало и конец фразы"
+            vm.voice.stop(send = true)
+        }
+        waitForText("Диктовка принята")
+        assertTrue(last(request()).getValue("content").toString().contains("Начало и конец фразы"))
+        assertTrue(vm.input.value.isEmpty())
+        assertFalse(vm.voice.listening)
+        assertEquals(1, server.requestCount)
+    }
+
     @Test fun sendingClosesMicrophoneAndPendingRecognitionCallbacks() {
         configure(false)
         instrument.uiAutomation.grantRuntimePermission(app.packageName, android.Manifest.permission.RECORD_AUDIO)
@@ -486,7 +522,7 @@ class MediaJourneyTest {
             configure(true, url = "https://kento-connectivity-check.invalid/v1")
             import(picture(1))
             submit("Проверка связи")
-            waitForText("Проверь сеть")
+            waitForText("Проверьте сеть")
             assertFalse(vm.sending.value)
         } finally {
             if (before == "0") device.executeShellCommand("cmd connectivity airplane-mode disable")

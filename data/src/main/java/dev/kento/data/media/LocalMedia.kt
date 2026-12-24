@@ -24,7 +24,7 @@ const val MAX_FILE = 20L * 1024 * 1024
 const val MAX_PAGES = 20
 private const val WEEK = 7L * 86400 * 1000
 
-class LocalMedia(private val app: Context, private val database: KentoDb) {
+class LocalMedia(private val app: Context, internal val database: KentoDb) {
     val dao = database.media()
     val directory = File(app.filesDir, "media").apply { mkdirs() }
     private val captures = File(directory, "capture").apply { mkdirs() }
@@ -48,7 +48,9 @@ class LocalMedia(private val app: Context, private val database: KentoDb) {
 
     suspend fun import(chat: String, uris: List<Uri>) = storeBatch(chat, uris.size) { index ->
         val uri = uris[index]
-        if (uri.scheme != "content") throw ProviderIssue(tr("Выберите файл через системный диалог"))
+        if (uri.scheme != "content" || uri.authority.isNullOrBlank()) {
+            throw ProviderIssue(tr("Выберите файл через системный диалог"))
+        }
         val resolver = app.contentResolver
         val info = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use {
             if (!it.moveToFirst()) null else it.getString(0) to it.getLong(1)
@@ -58,6 +60,10 @@ class LocalMedia(private val app: Context, private val database: KentoDb) {
             resolver.openInputStream(uri) ?: throw ProviderIssue(tr("Нет доступа к файлу"))
         }
     }
+
+    /** Unlike the document picker, a share is an unsolicited intent with untrusted URI extras. */
+    fun validShareUri(uri: Uri): Boolean = uri.scheme == "content" &&
+        !uri.authority.isNullOrBlank() && uri.authority?.substringAfterLast('@') != app.packageName + ".capture"
 
     suspend fun acceptCapture(chat: String, name: String) {
         val source = captureFile(name)
@@ -92,7 +98,7 @@ class LocalMedia(private val app: Context, private val database: KentoDb) {
             writes.withLock {
                 val row = copy(chat, "Kento", "image/*", limit = 32L * 1024 * 1024) { scratch.inputStream() }
                 val ext = if (row.mime == "image/jpeg") "jpg" else row.mime.substringAfter('/')
-                val result = row.copy(messageId = reply, name = "Kento-${row.id}.$ext")
+                val result = row.copy(messageId = reply, name = "Kento-${row.id}.$ext", origin = "generated")
                 try {
                     withContext(NonCancellable) {
                         database.withTransaction {
@@ -106,9 +112,10 @@ class LocalMedia(private val app: Context, private val database: KentoDb) {
     }
 
     private fun copy(chat: String, display: String, hint: String, limit: Long = MAX_FILE, open: () -> InputStream): Attachment {
-        val name = display.substringAfterLast('/').filterNot(Char::isISOControl).take(180).ifBlank { tr("Вложение") }
+        val name = display.substringAfterLast('/').substringAfterLast('\\').filterNot(Char::isISOControl).take(180).ifBlank { tr("Вложение") }
         val ext = name.substringAfterLast('.', "").lowercase()
-        if (ext.isNotEmpty() && ext !in setOf("jpg","jpeg","png","webp","heic","heif","pdf","wav","mp3","m4a","aac","ogg","flac","opus","3gp"))
+        val document = Documents.type(ext, hint.substringBefore(';').lowercase())
+        if (document == null && ext.isNotEmpty() && ext !in setOf("jpg","jpeg","png","webp","heic","heif","pdf","wav","mp3","m4a","aac","ogg","flac","opus","3gp"))
             throw ProviderIssue(tr("Неподдерживаемое расширение файла: .{0}", ext))
         val id = UUID.randomUUID().toString()
         val dest = File(directory, id)
@@ -128,6 +135,10 @@ class LocalMedia(private val app: Context, private val database: KentoDb) {
             } }
             if (total == 0L) throw ProviderIssue(tr("Пустой файл: {0}", name))
             val mime = when {
+                document != null -> {
+                    Documents.read(dest, document)
+                    document
+                }
                 hint.startsWith("image/") || ext in setOf("jpg","jpeg","png","webp","heic","heif") -> {
                     val bounds = Images.bounds(dest)
                     if (bounds.outMimeType !in setOf("image/jpeg","image/png","image/webp","image/heic","image/heif"))
@@ -165,15 +176,47 @@ class LocalMedia(private val app: Context, private val database: KentoDb) {
         writes.withLock { if (dao.remove(row.id) > 0) file(row).delete() }
     }
 
-    suspend fun ocr(row: Attachment): String = recognize(row).ifEmpty {
-        throw ProviderIssue(tr("На изображении «{0}» не удалось распознать текст", row.name))
+    /** A branch has its own bytes and IDs: deleting one branch can never break a sibling's files. */
+    suspend fun copyForBranch(originalMessageId: Long, newMessageId: Long) = withContext(Dispatchers.IO) {
+        writes.withLock {
+            val copies = mutableListOf<Attachment>()
+            try {
+                for (source in dao.sent(originalMessageId)) {
+                    ensureActive()
+                    val next = source.copy(id = UUID.randomUUID().toString(), messageId = newMessageId)
+                    copies += next
+                    file(source).copyTo(file(next))
+                }
+                if (copies.isNotEmpty()) withContext(NonCancellable) { database.withTransaction { dao.add(copies) } }
+            } catch (e: Exception) {
+                copies.forEach { file(it).delete() }
+                throw e
+            }
+        }
     }
+
+    /** For the explicit, confirmed library action only. Composer removal stays draft-only. */
+    suspend fun deleteFile(row: Attachment) = withContext(Dispatchers.IO) {
+        writes.withLock {
+            database.withTransaction {
+                if (dao.deleteFile(row.id, row.chatId) == 1) {
+                    dao.forgetContent(row.hash)
+                    val target = file(row)
+                    if (target.exists() && !target.delete()) throw ProviderIssue(tr("Не удалось удалить файл"))
+                }
+            }
+        }
+    }
+
+    fun documentText(row: Attachment) = Documents.read(file(row), row.mime)
+    fun pageCount(row: Attachment) = pdf(file(row)) { it.numberOfPages }
 
     /** Empty when the image holds no readable text. */
     suspend fun recognize(row: Attachment): String = withContext(Dispatchers.IO) {
         ocrLock.withLock {
             val now = System.currentTimeMillis()
-            dao.cached(row.hash, now)?.let { return@withLock it }
+            val persistent = database.chats().conversation(row.chatId)?.temporary == false
+            if (persistent) dao.cached(row.hash, now)?.let { return@withLock it }
             val base = File(app.filesDir, "ocr")
             for (lang in listOf("rus", "eng")) installAsset(app, "$lang.traineddata", File(base, "tessdata/$lang.traineddata"))
             val engine = TessBaseAPI()
@@ -184,7 +227,8 @@ class LocalMedia(private val app: Context, private val database: KentoDb) {
                     engine.setImage(bitmap)
                     engine.utF8Text.orEmpty().trim()
                 } finally { bitmap.recycle() }
-                if (text.isNotEmpty() && text.toByteArray().size < 512000) dao.cache(OcrEntry(row.hash, text, now + WEEK))
+                if (persistent && text.isNotEmpty() && text.toByteArray().size < 512000)
+                    cacheIfPresent(row, OcrEntry(row.hash, text, now + WEEK))
                 text
             } finally { engine.recycle() }
         }
@@ -220,8 +264,16 @@ class LocalMedia(private val app: Context, private val database: KentoDb) {
     suspend fun transcript(row: Attachment): String {
         val key = "whisper-small-q5_1-phrases:" + row.hash
         val now = System.currentTimeMillis()
-        dao.cached(key, now)?.let { return it }
-        return OfflineSpeech.transcribe(app, file(row)).also { dao.cache(OcrEntry(key, it, now + WEEK)) }
+        val persistent = database.chats().conversation(row.chatId)?.temporary == false
+        if (persistent) dao.cached(key, now)?.let { return it }
+        return OfflineSpeech.transcribe(app, file(row)).also {
+            if (persistent) cacheIfPresent(row, OcrEntry(key, it, now + WEEK))
+        }
+    }
+
+    /** A long OCR/transcription must not recreate a cache entry after the attachment or chat was removed. */
+    private suspend fun cacheIfPresent(row: Attachment, entry: OcrEntry) = database.withTransaction {
+        if (dao.cacheAllowed(row.id)) dao.cache(entry)
     }
 }
 

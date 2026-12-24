@@ -5,6 +5,8 @@ import dev.kento.data.settings.Settings
 import dev.kento.data.web.SearchHit
 import dev.kento.data.web.Trail
 import dev.kento.data.web.TrailRecorder
+import dev.kento.llm.Adapter
+import dev.kento.llm.Credit
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -15,19 +17,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class UsageTest {
-    private fun packet(raw: String) = Json.parseToJsonElement(raw).jsonObject
-
     /** Only the Refuseless `usage`; other gateways' money and shapes (OpenRouter cost, DeepSeek, Groq, ou) are not read. */
     @Test fun readsTheRefuselessUsage() {
-        val full = reportedUsage(packet("""{"choices":[],"usage":{"prompt_tokens":341,"completion_tokens":119,"total_tokens":460,
-            "prompt_tokens_details":{"cached_tokens":256},"completion_tokens_details":{"reasoning_tokens":37}}}"""))!!
+        val full = usageOf("""{"choices":[],"usage":{"prompt_tokens":341,"completion_tokens":119,"total_tokens":460,
+            "prompt_tokens_details":{"cached_tokens":256},"completion_tokens_details":{"reasoning_tokens":37}}}""")!!
         assertEquals(Reported(341, 119, 256, 37), full)
         // The first chunk of a stream reports the prompt before anything is written.
-        assertEquals(Reported(50, 0, 0, 0), reportedUsage(packet("""{"usage":{"prompt_tokens":50,"completion_tokens":0,"total_tokens":50,
-            "completion_tokens_details":{"reasoning_tokens":0}}}""")))
-        assertNull(reportedUsage(packet("""{"usage":{"input_tokens":10,"output_tokens":5,"cost":0.002},"ou":{"cost_usd":0.0001}}""")))
-        assertNull(reportedUsage(packet("""{"x_groq":{"usage":{"prompt_tokens":10,"completion_tokens":5}}}""")))
-        assertNull(reportedUsage(packet("""{"choices":[]}""")))
+        assertEquals(Reported(50, 0, 0, 0), usageOf("""{"usage":{"prompt_tokens":50,"completion_tokens":0,"total_tokens":50,
+            "completion_tokens_details":{"reasoning_tokens":0}}}"""))
+        assertNull(usageOf("""{"usage":{"input_tokens":10,"output_tokens":5,"cost":0.002},"ou":{"cost_usd":0.0001}}"""))
+        assertNull(usageOf("""{"x_groq":{"usage":{"prompt_tokens":10,"completion_tokens":5}}}"""))
+        assertNull(usageOf("""{"choices":[]}"""))
     }
 
     @Test fun pricesTheReportedTokens() {
@@ -63,9 +63,9 @@ class UsageTest {
     }
 
     @Test fun balancesOfBothProviders() {
-        fun read(raw: String) = readBalance(Json.parseToJsonElement(raw))
+        fun read(raw: String) = Adapter("refuseless").balance(Json.parseToJsonElement(raw))
         // Refuseless: what a new request can reserve, not the balance that still holds requests in flight.
-        assertEquals(Balance(41.3, "USD", 3.184211), read("""{"object":"credits","balance":42.5,"reserved":1.2,"available":41.3,
+        assertEquals(Credit(41.3, "USD", 3.184211), read("""{"object":"credits","balance":42.5,"reserved":1.2,"available":41.3,
             "key_limit":null,"key_spent":3.184211,"key_spent_since":null,"unit":"usd","updated_at":1793836800}"""))
         assertEquals(2.04, read("""{"object":"credits","data":{"remaining_usd":2.04,"balance_usd":2.04,"currency":"usd"}}""")!!.amount, 1e-9)
         assertNull(read("""{"data":[]}"""))
@@ -83,6 +83,13 @@ class UsageTest {
     @Test fun catalogOtherThanRefuselessIsRejected() {
         assertTrue(runCatching { modelCatalog("""{"models":[{"name":"llama3:latest"}]}""") }.exceptionOrNull() is ProviderIssue)
         assertTrue(runCatching { modelCatalog("""["a","b"]""") }.exceptionOrNull() is ProviderIssue)
+    }
+
+    /** The sources sheet keys its rows by address, so a page listed twice in an old answer must come out once. */
+    @Test fun anOldAnswerListsEachSourceOnce() {
+        val page = dev.kento.data.db.Source("A", "https://a.org/x")
+        assertEquals(listOf("https://a.org/x", "https://b.org/"),
+            Trail.ofSources(listOf(page, page.copy(title = "Again"), dev.kento.data.db.Source("B", "https://b.org/"))).visits.map { it.url })
     }
 
     @Test fun trailKeepsWhereTheSearchBeganAndWhatWasRead() {

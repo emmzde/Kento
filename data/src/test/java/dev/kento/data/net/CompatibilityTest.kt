@@ -7,6 +7,7 @@ import org.junit.Test
 
 /** Stored settings of earlier versions; the stream format itself is covered by StreamReaderTest. */
 class CompatibilityTest {
+    private val codec = Json { encodeDefaults = true }
     @Test fun migratesTheSingleProfileOfVersion011() {
         val book = decodeBook("""{"apiKey":"old","systemPrompt":"style","memoryModel":"background"}""")
         val migrated = book.active
@@ -27,7 +28,7 @@ class CompatibilityTest {
         assertEquals(100_000, dev.kento.data.settings.HISTORY_TOKENS)
         assertEquals(listOf(50_000, 100_000, 200_000), dev.kento.data.settings.HISTORY_CHOICES)
     }
-    @Test fun collapsesSeveralConnectionsIntoRefuselessAndOpenUncensored() {
+    @Test fun keepsOldConnectionsSeparateWhilePreservingTheDefaultAndImageRole() {
         val old = """{"activeId":"ou","bubble":"violet",
             "profiles":[
               {"id":"ou","name":"OU","baseUrl":"https://api.openuncensored.com/v1","apiKey":"ou-chat","model":"glm-5.3-flash-uncensored",
@@ -42,7 +43,10 @@ class CompatibilityTest {
             "web":{"engine":"Tavily","tavilyKey":"tv"}}"""
         val book = decodeBook(old)
         val s = book.active
-        assertEquals(1, book.profiles.size)
+        assertEquals(3, book.profiles.size)
+        assertEquals("sk-or", book.profiles.single { it.provider == "openrouter" }.apiKey)
+        assertEquals("ou", book.roles["image"]?.connectionId)
+        assertEquals("ou-chat", book.forRole("image")?.apiKey)
         assertEquals(BOOK_VERSION, book.version)
         // Key, models and level from the Refuseless profile; the user's own words and habits from the active one.
         assertEquals("abl_key", s.apiKey)
@@ -66,7 +70,7 @@ class CompatibilityTest {
         assertTrue(book.memory.background)
         assertEquals("tv", book.web.tavilyKey)
         // A migrated book reads back unchanged.
-        val again = decodeBook(Json { encodeDefaults = true }.encodeToString(book))
+        val again = decodeBook(codec.encodeToString(book))
         assertEquals(book, again)
     }
     @Test fun keepsTheOpenUncensoredImageApi() {
@@ -75,7 +79,7 @@ class CompatibilityTest {
         assertEquals("ou-img", book.images.apiKey)
         assertEquals(listOf("z-image-turbo"), book.images.catalog.map { it.id })
         assertTrue(legacyBook("""{"profiles":[]}"""))
-        assertFalse(legacyBook(Json { encodeDefaults = true }.encodeToString(book)))
+        assertFalse(legacyBook(codec.encodeToString(book)))
     }
     /** SearXNG and a Whisper server may still live on the local network. */
     @Test fun localHttpIsScoped() {

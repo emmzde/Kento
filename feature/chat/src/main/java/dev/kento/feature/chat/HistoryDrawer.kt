@@ -2,7 +2,6 @@ package dev.kento.feature.chat
 
 import dev.kento.core.text.tr
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
@@ -10,17 +9,18 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.ColorFilter
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -30,84 +30,92 @@ import androidx.compose.ui.unit.sp
 import dev.kento.core.ui.*
 import dev.kento.data.db.Conversation
 
-private const val RECENT_LIMIT = 6
-
-/** The compact side panel: brand, places, pinned and recent chats, then settings and a new chat at the bottom. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun HistoryDrawer(history: List<Conversation>, active: String, canSwitch: Boolean,
-    select: (String) -> Unit, newChat: () -> Unit, settings: () -> Unit, dossier: () -> Unit,
-    showAll: () -> Unit, search: () -> Unit, pin: (String, Boolean) -> Unit, delete: (String) -> Unit = {}) {
+internal fun HistoryDrawer(history: List<Conversation>, active: String, canSwitch: Boolean, vm: ChatViewModel,
+    home: () -> Unit, select: (String) -> Unit, newChat: () -> Unit, settings: () -> Unit, dossier: () -> Unit,
+    showAll: () -> Unit, search: () -> Unit, pin: (String, Boolean) -> Unit, delete: (String) -> Unit = {},
+    openFiles: (() -> Unit)? = null) {
     var menuFor by remember { mutableStateOf<String?>(null) }
+    var organize by remember { mutableStateOf<Conversation?>(null) }
+    organize?.let { OrganizeDialog(vm, it) { organize = null } }
     val feedback = LocalHapticFeedback.current
-    Screen(Modifier.fillMaxSize(), Night) {
-    Column(Modifier.fillMaxSize().systemBarsPadding().padding(horizontal = 14.dp)) {
-        Row(Modifier.fillMaxWidth().padding(start = 8.dp, top = 10.dp, bottom = 18.dp), verticalAlignment = Alignment.CenterVertically) {
-            Image(painterResource(dev.kento.core.ui.R.drawable.kento_wordmark_mask), "Kento", Modifier.height(25.dp),
-                colorFilter = ColorFilter.tint(Paper))
-            Spacer(Modifier.weight(1f))
-            ToolButton(Glyph.Search, tr("Поиск по чатам"), search)
-        }
-        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
-            Place(Glyph.Book, tr("Досье"), dossier)
-            HorizontalDivider(Modifier.padding(horizontal = 8.dp, vertical = 14.dp), color = Line.copy(alpha = .6f))
-            Text(tr("Недавние"), Modifier.padding(start = 10.dp, bottom = 6.dp), color = Muted, fontSize = 13.sp)
-            if (history.isEmpty()) Text(tr("Пока нет переписок"), Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-                color = Muted.copy(alpha = .7f), fontSize = 14.sp)
-            // Pinned chats come first from the database and are always shown, whatever the recent limit.
-            val shown = history.filter { it.pinned } + history.filterNot { it.pinned }.take(RECENT_LIMIT)
-            shown.forEach { chat ->
-                Box {
-                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                        .then(if (chat.id == active) Modifier.surface(RoundedCornerShape(12.dp), SurfaceHigh) else Modifier)
-                        .combinedClickable(enabled = canSwitch, onLongClick = {
-                            feedback.performHapticFeedback(HapticFeedbackType.LongPress)
-                            menuFor = chat.id
-                        }) { select(chat.id) }.heightIn(min = 42.dp).padding(horizontal = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Symbol(if (chat.pinned) Glyph.Pin else Glyph.Chat, color = Muted, size = 16.dp)
-                        Text(chat.title, color = Paper, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    DropdownMenu(menuFor == chat.id, { menuFor = null }, containerColor = menuColor) {
-                        DropdownMenuItem(text = { Text(if (chat.pinned) tr("Открепить") else tr("Закрепить")) },
-                            onClick = { menuFor = null; pin(chat.id, !chat.pinned) },
-                            leadingIcon = { Symbol(Glyph.Pin, color = Paper, size = 18.dp) })
-                        DropdownMenuItem(text = { Text(tr("Удалить чат")) }, onClick = { menuFor = null; delete(chat.id) },
-                            leadingIcon = { Symbol(Glyph.Trash, color = Paper, size = 18.dp) })
+    val pinned = remember(history) { history.filter { it.pinned } }
+    val recent = remember(history) { history.filterNot { it.pinned } }
+    Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(listOf(
+        Color(0xDB303030), Color(0xB3202020), Color(0x98181818)))).systemBarsPadding()) {
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 15.dp, end = 15.dp, top = 56.dp, bottom = 96.dp)) {
+            item {
+                Place(Glyph.Home, tr("Главная"), home)
+                Place(Glyph.Book, tr("Досье"), dossier)
+                AssistantActions(vm)
+                if (openFiles != null) Place(Glyph.File, tr("Файлы"), openFiles)
+                Place(Glyph.Chat, tr("Показать все"), showAll)
+                Spacer(Modifier.height(10.dp))
+            }
+            if (history.isEmpty()) item { Text(tr("Пока нет переписок"), Modifier.padding(12.dp), color = Muted, fontSize = 15.sp) }
+            for (group in listOf(pinned, recent)) {
+                if (group.isEmpty()) continue
+                item {
+                    Text(if (group === pinned) tr("Закреплённые") else tr("Недавние"),
+                        Modifier.padding(start = 12.dp, top = 16.dp, bottom = 12.dp),
+                        color = Paper, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                }
+                items(group, key = { it.id }) { chat ->
+                    Box {
+                        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+                            .background(if (chat.id == active) Color.White.copy(alpha = .1f) else Color.Transparent)
+                            .combinedClickable(enabled = canSwitch, onLongClick = {
+                                feedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                                menuFor = chat.id
+                            }) { select(chat.id) }.heightIn(min = 46.dp).padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text(chat.title, color = Paper, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        DropdownMenu(menuFor == chat.id, { menuFor = null }, containerColor = menuColor) {
+                            OrganizeActions(vm, chat, { menuFor = null }, { organize = chat })
+                            DropdownMenuItem(text = { Text(if (chat.pinned) tr("Открепить") else tr("Закрепить")) },
+                                onClick = { menuFor = null; pin(chat.id, !chat.pinned) },
+                                leadingIcon = { Symbol(Glyph.Pin, color = Paper, size = 18.dp) })
+                            DropdownMenuItem(text = { Text(tr("Удалить чат")) }, onClick = { menuFor = null; delete(chat.id) },
+                                leadingIcon = { Symbol(Glyph.Trash, color = Paper, size = 18.dp) })
+                        }
                     }
                 }
             }
-            if (history.isNotEmpty()) Row(Modifier.clip(RoundedCornerShape(12.dp)).clickable(onClick = showAll)
-                .padding(horizontal = 10.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(tr("Показать все"), color = Muted, fontSize = 14.sp)
-                Symbol(Glyph.Right, color = Muted, size = 13.dp)
-            }
         }
-        Row(Modifier.fillMaxWidth().padding(start = 4.dp, top = 10.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(46.dp).surface(CircleShape, SurfaceHigh).clickable(role = Role.Button, onClick = settings)
-                .semantics(mergeDescendants = true) { contentDescription = tr("Настройки") }, contentAlignment = Alignment.Center) {
-                Symbol(Glyph.Settings, color = Paper, size = 21.dp)
+        Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+            .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xED202020), Color(0xFF202020))))
+            .padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.height(48.dp).clip(CircleShape).background(ActionBlue)
+                .combinedClickable(enabled = canSwitch, role = Role.Button, onClick = newChat,
+                    onLongClickLabel = tr("Новый временный чат"), onLongClick = { vm.newTemporary(); home() })
+                .padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Symbol(Glyph.New, size = 22.dp)
+                Text(tr("Новый чат"), color = Paper, fontSize = 16.sp)
             }
             Spacer(Modifier.weight(1f))
-            Row(Modifier.height(46.dp).then(if (LocalGlass.current) Modifier.lightGlass(CircleShape) else Modifier.clip(CircleShape).background(Paper))
-                .clickable(enabled = canSwitch, onClick = newChat)
-                .padding(start = 16.dp, end = 20.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Symbol(Glyph.Plus, color = Panel, size = 18.dp)
-                Text(tr("Новый чат"), color = Panel, fontSize = 15.sp)
+            Row(Modifier.height(48.dp).surface(CircleShape, SurfaceHigh, outline = true),
+                verticalAlignment = Alignment.CenterVertically) {
+                ToolButton(Glyph.Search, tr("Поиск по чатам"), search)
+                Box(Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button, onClick = settings)
+                    .semantics(mergeDescendants = true) { contentDescription = tr("Настройки") },
+                    contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(32.dp).background(Color(0xFFCD5000), CircleShape), contentAlignment = Alignment.Center) {
+                        Symbol(Glyph.Settings, size = 20.dp)
+                    }
+                }
             }
         }
-    }
     }
 }
 
 @Composable
-private fun Place(icon: Glyph, title: String, open: () -> Unit) {
-    Row(Modifier.fillMaxWidth().then(if (LocalGlass.current) Modifier.glass(RoundedCornerShape(24.dp)) else Modifier.clip(RoundedCornerShape(12.dp)))
-        .clickable(onClick = open).heightIn(min = 48.dp)
-        .padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-        Symbol(icon, color = Paper, size = 21.dp)
-        Text(title, color = Paper, fontSize = 16.sp)
+internal fun Place(icon: Glyph, title: String, open: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).clickable(onClick = open).heightIn(min = 58.dp)
+        .padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(15.dp)) {
+        Symbol(icon, color = Paper, size = 26.dp)
+        Text(title, color = Paper, fontSize = 23.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-.45).sp)
     }
 }

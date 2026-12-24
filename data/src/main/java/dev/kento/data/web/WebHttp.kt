@@ -22,7 +22,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 internal val webHttp = OkHttpClient.Builder().callTimeout(12, TimeUnit.SECONDS)
     .followRedirects(false).retryOnConnectionFailure(false)
     .addInterceptor { chain ->
-        chain.proceed(chain.request().newBuilder().header("User-Agent", "Kento/0.2 (Android)").build())
+        chain.proceed(chain.request().newBuilder().header("User-Agent", "Kento/1.0 (Android)").build())
     }.build()
 
 internal val publicPages = webHttp.newBuilder().proxy(Proxy.NO_PROXY)

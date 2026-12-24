@@ -1,6 +1,7 @@
 package dev.kento.data.db
 
 import androidx.room.Entity
+import androidx.room.ColumnInfo
 import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -8,7 +9,24 @@ import androidx.room.PrimaryKey
 @Entity(tableName = "chats")
 data class Conversation(@PrimaryKey val id: String, val title: String, val updatedAt: Long,
     /** Pinned chats stay at the top of every list. */
-    @androidx.room.ColumnInfo(defaultValue = "0") val pinned: Boolean = false)
+    @ColumnInfo(defaultValue = "0") val pinned: Boolean = false,
+    /** Only ancestors of this message are visible. Null while the chat is a draft. */
+    val leafId: Long? = null,
+    @ColumnInfo(defaultValue = "") val connectionId: String = "",
+    @ColumnInfo(defaultValue = "") val modelId: String = "",
+    @ColumnInfo(defaultValue = "") val assistantId: String = "",
+    @ColumnInfo(defaultValue = "0") val archived: Boolean = false,
+    val folderId: String? = null,
+    @ColumnInfo(defaultValue = "0") val temporary: Boolean = false,
+    @ColumnInfo(defaultValue = "inherit") val memoryMode: String = "inherit"
+) {
+    fun memoryEnabled(global: Boolean, assistant: String = "inherit"): Boolean = !temporary &&
+        when (if (memoryMode == "inherit") assistant else memoryMode) {
+            "on" -> true
+            "off" -> false
+            else -> global
+        }
+}
 
 @Entity(tableName = "messages", foreignKeys = [
     ForeignKey(entity = Conversation::class, parentColumns = ["id"], childColumns = ["chatId"], onDelete = ForeignKey.CASCADE)
@@ -37,7 +55,15 @@ data class Message(
      * count (see [dev.kento.data.memory.TokenScale]); 0 when the provider reported nothing.
      */
     @androidx.room.ColumnInfo(defaultValue = "0") val promptTokens: Int = 0,
-    @androidx.room.ColumnInfo(defaultValue = "0") val promptEstimate: Int = 0
+    @ColumnInfo(defaultValue = "0") val promptEstimate: Int = 0,
+    val parentId: Long? = null,
+    @ColumnInfo(defaultValue = "") val connectionId: String = "",
+    /** Opaque provider data may only be replayed on the exact same connection and model. */
+    @ColumnInfo(defaultValue = "") val replay: String = "",
+    @ColumnInfo(defaultValue = "") val toolLog: String = "",
+    @ColumnInfo(defaultValue = "0") val ttftMs: Long = 0,
+    @ColumnInfo(defaultValue = "0") val genMs: Long = 0,
+    @ColumnInfo(defaultValue = "0") val contextWindow: Int = 0
 ) {
     fun sourceList(): List<Source> = if (sources.isBlank()) emptyList()
         else runCatching { sourceJson.decodeFromString<List<Source>>(sources) }.getOrDefault(emptyList())
@@ -54,7 +80,7 @@ fun encodeSources(list: List<Source>): String = if (list.isEmpty()) "" else sour
 /**
  * "Earlier in this chat": the background model's summary of every message up to [upToMessageId], sent as the second
  * system message instead of those messages once the chat outgrew its history budget. One per chat; it goes with the
- * chat, and an edit at or before [upToMessageId] drops it so the next request builds it again.
+ * chat. It is usable only while [upToMessageId] is an ancestor of the selected leaf.
  */
 @Entity(tableName = "chat_summaries", foreignKeys = [
     ForeignKey(entity = Conversation::class, parentColumns = ["id"], childColumns = ["chatId"], onDelete = ForeignKey.CASCADE)
