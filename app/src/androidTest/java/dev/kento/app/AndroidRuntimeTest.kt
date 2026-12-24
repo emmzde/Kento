@@ -1,6 +1,10 @@
 package dev.kento.app
 
+import android.graphics.Color
+import android.util.TypedValue
 import androidx.test.core.app.ApplicationProvider
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -25,5 +29,15 @@ class AndroidRuntimeTest {
             }
         }
         assertTrue(broken.joinToString("\n"), broken.isEmpty())
+    }
+
+    /** Android 12+ paints the launch screen with windowBackground only if it is a resource, otherwise with system white. */
+    @Test fun launchScreenIsBlackInTheLightSystemTheme() {
+        val app = ApplicationProvider.getApplicationContext<TestApp>()
+        val theme = app.resources.newTheme().apply { applyStyle(app.applicationInfo.theme, true) }
+        val background = TypedValue()
+        assertTrue(theme.resolveAttribute(android.R.attr.windowBackground, background, true))
+        assertNotEquals("windowBackground is a literal color", 0, background.resourceId)
+        assertEquals(Color.BLACK, background.data)
     }
 }

@@ -33,6 +33,7 @@ Later versions will install over 1.0.0.
 - Searching the chat list could close the app on texts with the letter “İ”.
 - A very large number in the answer limit turned into one token.
 - The backup and dossier pages closed the app on phones without a system file picker.
+- With a light system theme the app opened with a white flash.
 
 ## Good to know
 
