@@ -73,7 +73,7 @@ class DesignShowcaseTest {
     private fun ask(text: String) {
         ui.onNodeWithContentDescription("Сообщение").performClick()
         ui.onNodeWithContentDescription("Сообщение").performTextInput(text)
-        ui.onNodeWithContentDescription("Отправить").performClick()
+        ui.onNodeWithContentDescription("Отправить").tapAtRest()
         hideKeyboard()
     }
 

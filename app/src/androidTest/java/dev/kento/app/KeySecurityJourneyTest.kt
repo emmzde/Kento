@@ -51,7 +51,7 @@ class KeySecurityJourneyTest {
             ui.onNodeWithContentDescription("Сообщение").performClick()
             ui.waitUntil(10_000) { ui.onAllNodesWithText(model).fetchSemanticsNodes().isNotEmpty() }
             ui.onNodeWithContentDescription("Сообщение").performTextInput(prompt)
-            ui.onNodeWithContentDescription("Отправить").performClick()
+            ui.onNodeWithContentDescription("Отправить").tapAtRest()
             ui.waitUntil(10_000) {
                 ui.onAllNodesWithText("Проверьте API-ключ (HTTP 401)", substring = true).fetchSemanticsNodes().isNotEmpty()
             }

@@ -59,7 +59,7 @@ class ContextJourneyTest {
                         "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":137,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n"
                 ))
                 ui.onNodeWithContentDescription("Сообщение").performTextInput("Recall the almanac tag.")
-                ui.onNodeWithContentDescription("Отправить").performClick()
+                ui.onNodeWithContentDescription("Отправить").tapAtRest()
                 ui.waitUntil(10_000) { ui.onAllNodesWithText("Context fixture answer").fetchSemanticsNodes().isNotEmpty() }
                 val request = checkNotNull(server.takeRequest(2, TimeUnit.SECONDS))
                 val payload = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
@@ -73,7 +73,7 @@ class ContextJourneyTest {
                 assertEquals("true", payload.getValue("stream_options").jsonObject.getValue("include_usage").jsonPrimitive.content)
 
                 ui.onNodeWithContentDescription("Сообщение").performTextInput("Too large. ".repeat(480))
-                ui.onNodeWithContentDescription("Отправить").performClick()
+                ui.onNodeWithContentDescription("Отправить").tapAtRest()
                 ui.waitUntil(10_000) {
                     ui.onAllNodesWithText("Сообщение и системный промпт превышают бюджет контекста").fetchSemanticsNodes().isNotEmpty()
                 }

@@ -96,7 +96,7 @@ class WebSearchJourneyTest {
 
     private fun send(question: String) {
         ui.onNodeWithContentDescription("Сообщение").performClick().performTextInput(question)
-        ui.onNodeWithContentDescription("Отправить").performClick()
+        ui.onNodeWithContentDescription("Отправить").tapAtRest()
     }
     private fun reply(): Message = runBlocking { app.db.recent(chat, 1).first().single() }
     private fun waitReply(): Message {

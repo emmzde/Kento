@@ -94,7 +94,7 @@ class ConnectionJourneyTest {
         ui.waitUntil(10_000) { chat.book.value?.prompts?.size == 1 }
         ui.onNodeWithContentDescription("Сообщение").performTextReplacement("/Шаб")
         waitText("Шаблон QA")
-        ui.onNodeWithText("Шаблон QA").performClick()
+        ui.onNodeWithText("Шаблон QA").tapAtRest()
         ui.onNodeWithText("тема").performTextReplacement("свет")
         ui.onNodeWithText("пример").performTextReplacement("OLED")
         ui.onNodeWithText("Вставить").performClick()

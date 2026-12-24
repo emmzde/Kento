@@ -130,7 +130,7 @@ class DeviceSearchJourneyTest {
                 ui.waitUntil(10000) { ui.onAllNodesWithText("web-qa").fetchSemanticsNodes().isNotEmpty() }
                 ui.onNodeWithContentDescription("Включить веб-поиск").performClick()
                 ui.onNodeWithContentDescription("Сообщение").performTextInput(question)
-                ui.onNodeWithContentDescription("Отправить").performClick()
+                ui.onNodeWithContentDescription("Отправить").tapAtRest()
                 // A user row also has state=done. Track this generation, not a transient branch tip
                 // or an older conversation with the same display title.
                 val replyId = runBlocking { withTimeout(15_000) {

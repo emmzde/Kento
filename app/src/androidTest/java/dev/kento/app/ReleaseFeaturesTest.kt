@@ -50,7 +50,7 @@ class ReleaseFeaturesTest {
     private fun awaitIdle() = ui.waitUntil(15000) { ui.onAllNodesWithContentDescription("Остановить").fetchSemanticsNodes().isEmpty() }
     private fun send(text: String) {
         ui.onNodeWithContentDescription("Сообщение").performTextReplacement(text)
-        ui.onNodeWithContentDescription("Отправить").performClick()
+        ui.onNodeWithContentDescription("Отправить").tapAtRest()
     }
     private fun lastUser() = Json.parseToJsonElement(checkNotNull(server.takeRequest(5, TimeUnit.SECONDS)).body.readUtf8()).jsonObject
         .getValue("messages").jsonArray.last { it.jsonObject.getValue("role").jsonPrimitive.content == "user" }

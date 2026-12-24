@@ -88,7 +88,7 @@ class MediaJourneyTest {
         val field = ui.onNodeWithContentDescription("Сообщение")
         field.performClick()
         field.performTextInput(question)
-        ui.onNodeWithContentDescription("Отправить").performClick()
+        ui.onNodeWithContentDescription("Отправить").tapAtRest()
     }
     private fun answer(text: String) = RefuselessSse.answer(text)
     private fun waitForText(text: String) = ui.waitUntil(90000) { ui.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty() }

@@ -57,7 +57,7 @@ class ChatJourneyTest {
         awaitText(model)
         enqueueAnswer("Initial reply")
         action("Сообщение").performTextInput(question)
-        action("Отправить").performClick()
+        action("Отправить").tapAtRest()
         awaitText("Initial reply")
         val chat = runBlocking { checkNotNull(app.db.latest()) }
         try {
@@ -132,7 +132,7 @@ class ChatJourneyTest {
             action("Сообщение").performClick()
             awaitText("concurrency-chat")
             action("Сообщение").performTextInput("Hello while the memory works")
-            action("Отправить").performClick()
+            action("Отправить").tapAtRest()
             awaitText("Reply without waiting")
             chat = runBlocking { app.db.latest() }
             // The analysis got its answer because the chat request came, not because its wait ran out.
@@ -260,7 +260,7 @@ class ChatJourneyTest {
         server.enqueue(MockResponse().setHeader("Content-Type", "text/event-stream")
             .setBody(events.joinToString("") { "data: $it\n\n" }).throttleBody(48, 80, TimeUnit.MILLISECONDS))
         action("Сообщение").performTextInput(sent)
-        action("Отправить").performClick()
+        action("Отправить").tapAtRest()
         awaitText("Готово")
         // The throttled stream shows "Готово" before the code block arrives; its copy button comes with the block.
         ui.waitUntil(10_000) { ui.onAllNodesWithContentDescription("Скопировать код").fetchSemanticsNodes().isNotEmpty() }
@@ -292,7 +292,7 @@ class ChatJourneyTest {
             .setBody("data: {\"choices\":[{\"delta\":{\"content\":\"Начало\"}}]}\n\n" + ": waiting\n\n".repeat(400))
             .throttleBody(80, 300, TimeUnit.MILLISECONDS))
         action("Сообщение").performTextInput("Ещё")
-        action("Отправить").performClick()
+        action("Отправить").tapAtRest()
         awaitText("Начало")
         action("Остановить").performClick()
         awaitText("Остановлено")
