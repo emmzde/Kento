@@ -1,6 +1,8 @@
 package dev.kento.feature.settings
 
 import dev.kento.core.text.tr
+import dev.kento.data.net.supportsForcedChoice
+import dev.kento.data.settings.displayName
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -49,7 +51,7 @@ internal fun InstructionsPage(s: Settings, vm: SettingsEditor) {
             tr("поэтому кэш промпта у провайдера не сбрасывается"), Glyph.Clock) { on -> vm.edit { it.copy(promptClock = on) } }
     }
     val bytes = listOf(s.promptFormat, s.systemPrompt, s.promptValues).sumOf { it.trim().toByteArray().size }
-    if (bytes > 0) Hint(tr("Ваши блоки: примерно {0} токенов. Они идут первыми и не меняются от сообщения к сообщению, поэтому Refuseless берёт их из кэша в несколько раз дешевле.", (bytes + 2) / 3))
+    if (bytes > 0) Hint(tr("Ваши блоки: примерно {0} токенов. Они идут в начале запроса. Экономия на кэше зависит от провайдера.", (bytes + 2) / 3))
     Hint(tr("Промпт хранится зашифрованным."))
 }
 
@@ -91,15 +93,15 @@ internal fun MemoryPage(s: Settings, memory: MemorySettings, vm: SettingsEditor,
     ChoiceGroup(Card) {
         NavigationRow(tr("Фоновая модель"), s.memoryModel.ifBlank {
             s.background().takeIf(String::isNotBlank)?.let { tr("{0} · по умолчанию", it) } ?: tr("Не выбрана")
-        }, onClick = pickModel)
+        }, subtitle = s.displayName(), onClick = pickModel)
         ChoiceDivider()
         SwitchRow(tr("Запоминать факты"), memory.background,
             tr("После ответа фоновая модель находит в ваших сообщениях факты о вас и сохраняет их в досье"), enabled = memory.enabled) { on ->
             vm.editMemory { it.copy(background = on) }
         }
     }
-    Hint(tr("Фоновая модель работает без рассуждений: запоминает факты и придумывает названия чатам. По умолчанию — ") +
-        tr("DeepSeek V4.1 Flash Abliterated Fast: не отказывает и стоит доли цента. deepseek-v4.1-flash-fast в 12 раз дешевле, но может отказать."))
+    if (!s.backgroundSettings().supportsForcedChoice()) Hint(tr("Для автоматического запоминания выберите модель с обязательным вызовом инструментов."))
+    Hint(tr("Фоновая модель создаёт сводки, запоминает факты и придумывает названия чатам. Провайдер может брать плату за эти запросы."))
 }
 
 /** Offline dictation and audio transcription: the Whisper model is downloaded here or from the chat when first needed. */

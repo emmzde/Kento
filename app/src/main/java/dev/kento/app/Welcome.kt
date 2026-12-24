@@ -3,10 +3,11 @@ package dev.kento.app
 import android.content.Context
 import android.content.Intent
 import android.graphics.RuntimeShader
-import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.annotation.RequiresApi
+import androidx.core.content.edit
+import androidx.core.net.toUri
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -50,7 +51,7 @@ private const val SEEN = "welcomed"
 private const val GITHUB = "https://github.com/emmzde"
 
 internal fun welcomed(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(SEEN, false)
-private fun markWelcomed(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(SEEN, true).apply()
+private fun markWelcomed(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putBoolean(SEEN, true) }
 
 /**
  * The first screen after installing, in the spirit of an iPhone's "hello": OLED black, the Earth's limb at the bottom
@@ -95,7 +96,7 @@ internal fun Welcome(done: () -> Unit) {
             Spacer(Modifier.height(22.dp))
             // The people behind it: the author's GitHub, as a small glass chip under "From people."
             Row(Modifier.reveal(parts[3]).height(38.dp).glass(CircleShape)
-                .clickable(role = Role.Button) { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(GITHUB))) } }
+                .clickable(role = Role.Button) { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, GITHUB.toUri())) } }
                 .semantics { contentDescription = "GitHub emmzde" }.padding(horizontal = 14.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Symbol(Glyph.Github, color = Paper, size = 17.dp)

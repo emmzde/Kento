@@ -100,7 +100,8 @@ class ContextLayoutTest {
 
     @Test fun attachmentToolsAreAFixedSetWithoutIds() {
         val media = JsonArray(MEDIA_TOOLS.map { it.schema }).toString()
-        assertEquals(listOf("read_media_queue", "image_edit", "ocr", "exif", "pdf_extract", "transcribe_audio"), MEDIA_TOOLS.map { it.name })
+        assertEquals(listOf("read_media_queue", "image_edit", "ocr", "exif", "pdf_extract", "transcribe_audio", "read_file"),
+            MEDIA_TOOLS.map { it.name })
         assertFalse(media.contains("\"enum\":[\"f"))
         // uri is a free string checked by the tool, not an enum of the chat's files.
         val uri = MEDIA_TOOLS.first { it.name == "ocr" }.schema.getValue("function").jsonObject.getValue("parameters").jsonObject

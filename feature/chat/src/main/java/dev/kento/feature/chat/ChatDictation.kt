@@ -22,6 +22,11 @@ interface DictationHost {
 
 /** One user-controlled dictation, made up of short, main-thread Android recognition sessions. */
 class ChatDictation(private val context: Context) {
+    // These are foreground screen requests, never permission to start recording in the background.
+    internal var entry by mutableStateOf<QuickEntry?>(null)
+    internal var readText by mutableStateOf<String?>(null)
+    fun openVoice() { if (!listening && !finishing) entry = QuickEntry.VOICE }
+    fun readAloud(text: String) { if (!listening && !finishing) readText = text }
     internal val input = MutableStateFlow("")
     internal var issue by mutableStateOf<String?>(null)
     /** Set when offline dictation was asked for before its Whisper model was downloaded. */
@@ -33,8 +38,15 @@ class ChatDictation(private val context: Context) {
      * it current from the settings store.
      */
     @Volatile var cloud: dev.kento.data.settings.SpeechEndpoint? = null
-    /** Set while the last piece of a cloud dictation is being transcribed after the user pressed stop. */
+    private var original = ""
+    private var sendWhenReady = false
+    internal var sendResult by mutableStateOf<String?>(null)
+    private var systemLevel = 0f
+    internal val level get() = fallback?.level ?: systemLevel
+
+    /** Both Android and Whisper can return more words after the microphone stops. */
     internal var finishing by mutableStateOf(false)
+        private set
     private val speechApi by lazy { dev.kento.data.media.SpeechApi() }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -58,7 +70,11 @@ class ChatDictation(private val context: Context) {
     }
 
     fun start() {
-        if (listening) return
+        if (listening || finishing) return
+        original = input.value
+        sendResult = null
+        sendWhenReady = false
+        systemLevel = 0f
         releasePhrase()
         issue = null
         needsModel = false
@@ -68,13 +84,13 @@ class ChatDictation(private val context: Context) {
         try {
             context.startForegroundService(Intent(context, DictationService::class.java))
         } catch (_: RuntimeException) {
-            fail(tr("Android не разрешил включить микрофон. Открой чат и попробуй снова."))
+            fail(tr("Android не разрешил включить микрофон. Откройте чат и попробуйте снова."))
         }
     }
 
     internal fun attach(host: DictationService) {
         service = host
-        if (listening) listen() else close()
+        if (listening) listen() else { service = null; host.stopSelf() }
     }
 
     internal fun detach(host: DictationService) {
@@ -88,21 +104,45 @@ class ChatDictation(private val context: Context) {
         input.value = listOf(input.value.trimEnd(), words.trim()).filter(String::isNotEmpty).joinToString(" ")
     }
 
-    fun stop() {
+    fun stop(send: Boolean = false) {
+        if (!listening) return
+        sendWhenReady = send
         listening = false
+        finishing = true
         handler.removeCallbacksAndMessages(null)
-        fallback?.let { if (cloud?.configured == true) finishing = true; it.finish(); return }
-        val current = recognizer ?: return close()
-        // Give engines without partial results a chance to return the last spoken words.
-        handler.postDelayed(::close, 4_000)
+        fallback?.let { it.finish(); return }
+        val current = recognizer ?: return complete(null)
+        handler.postDelayed({ complete(null) }, 4_000)
         try {
             current.stopListening()
         } catch (_: RuntimeException) {
-            close()
+            complete(tr("Не удалось распознать речь"))
         }
     }
 
+    fun cancel() {
+        if (!listening && !finishing) return
+        input.value = original
+        close()
+    }
+
+    private fun complete(error: String?) {
+        if (error != null) return fail(error)
+        val result = input.value
+        val changed = result.trim() != original.trim()
+        val send = sendWhenReady && changed
+        close()
+        if (!changed) issue = tr("Не удалось расслышать речь. Попробуйте ещё раз.")
+        if (send) sendResult = result
+    }
+
     fun close() {
+        entry = null
+        readText = null
+        issue = null
+        original = ""
+        sendWhenReady = false
+        sendResult = null
         listening = false
         finishing = false
         releasePhrase()
@@ -141,7 +181,7 @@ class ChatDictation(private val context: Context) {
                 // Pieces of 10–45 s cut at a pause: the model hears whole thoughts and punctuates them; each piece
                 // carries the end of the text before it, so names and style stay consistent across pieces.
                 val russian = java.util.Locale.getDefault().language == "ru"
-                val engine = WhisperDictation(context, ::append, { error -> finishing = false; if (error == null) close() else fail(error) },
+                val engine = WhisperDictation(context, ::append, ::complete,
                     longest = 45, shortest = 10.0, pause = .8) { pcm, said ->
                     speechApi.transcribe(endpoint, pcm, prompt = said.takeLast(300).ifBlank {
                         if (russian) "Привет. Вот что я хочу сказать, с правильной пунктуацией." else null
@@ -157,7 +197,7 @@ class ChatDictation(private val context: Context) {
                     needsModel = true
                     return
                 }
-                val engine = WhisperDictation(context, ::append, { error -> if (error == null) close() else fail(error) })
+                val engine = WhisperDictation(context, ::append, ::complete)
                 fallback = engine
                 engine.start()
                 return
@@ -167,7 +207,7 @@ class ChatDictation(private val context: Context) {
             current.setRecognitionListener(Phrase(current, input.value))
             current.startListening(request)
         } catch (_: SecurityException) {
-            fail(tr("Android запретил доступ к микрофону. Проверь разрешения Kento."))
+            fail(tr("Android запретил доступ к микрофону. Проверьте разрешения Kento."))
         } catch (_: RuntimeException) {
             fail(tr("Не удалось запустить службу распознавания речи Android."))
         }
@@ -193,7 +233,7 @@ class ChatDictation(private val context: Context) {
             if (!current) return
             update(results)
             failures = 0
-            restart(150)
+            if (finishing) complete(null) else restart(150)
         }
 
         override fun onEndOfSpeech() {
@@ -204,7 +244,9 @@ class ChatDictation(private val context: Context) {
         override fun onError(error: Int) {
             if (!current) return
             if (!listening) {
-                close()
+                if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+                    complete(null)
+                else fail(tr("Не удалось распознать речь"))
                 return
             }
             when (error) {
@@ -213,7 +255,7 @@ class ChatDictation(private val context: Context) {
                     restart(250)
                 }
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
-                    fail(tr("Android запретил доступ к микрофону. Проверь разрешения Kento."))
+                    fail(tr("Android запретил доступ к микрофону. Проверьте разрешения Kento."))
                 SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
                     { useWhisper = true; restart(100) }
                 SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
@@ -235,7 +277,9 @@ class ChatDictation(private val context: Context) {
 
         override fun onReadyForSpeech(params: Bundle?) = Unit
         override fun onBeginningOfSpeech() = Unit
-        override fun onRmsChanged(rmsdB: Float) = Unit
+        override fun onRmsChanged(rmsdB: Float) {
+            if (current) systemLevel = (rmsdB / 10f).coerceIn(0f, 1f)
+        }
         override fun onBufferReceived(buffer: ByteArray?) = Unit
         override fun onEvent(eventType: Int, params: Bundle?) = Unit
     }

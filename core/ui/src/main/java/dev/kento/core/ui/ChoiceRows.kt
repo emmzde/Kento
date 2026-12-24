@@ -5,6 +5,8 @@ import dev.kento.core.text.tr
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -27,7 +29,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-val GroupShape = RoundedCornerShape(22.dp)
+val GroupShape = RoundedCornerShape(26.dp)
 
 /** A rounded card of rows. On black screens pass [Card]; inside sheets the default stands out from [Panel]. */
 @Composable
@@ -37,23 +39,29 @@ fun ChoiceGroup(color: Color = SurfaceHigh, content: @Composable ColumnScope.() 
 
 @Composable
 fun ChoiceDivider(inset: Boolean = false) = HorizontalDivider(Modifier.padding(start = if (inset) 52.dp else 0.dp),
-    thickness = 1.dp, color = Color.White.copy(alpha = .06f))
+    thickness = .75.dp, color = Color.White.copy(alpha = .15f))
 
 @Composable
 fun NavigationRow(title: String, value: String = "", icon: Glyph? = null, subtitle: String = "", tint: Color = Paper,
     trailing: Glyph? = Glyph.Right, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).heightIn(min = 56.dp)
+    NavigationRow(title, Modifier, value, icon, subtitle, tint, trailing, onClick)
+}
+
+@Composable
+fun NavigationRow(title: String, modifier: Modifier, value: String = "", icon: Glyph? = null, subtitle: String = "",
+    tint: Color = Paper, trailing: Glyph? = Glyph.Right, onClick: () -> Unit) {
+    Row(modifier.fillMaxWidth().clickable(onClick = onClick).heightIn(min = 52.dp)
         .padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
         if (icon != null) {
             Symbol(icon, color = tint, size = 21.dp)
-            Spacer(Modifier.width(15.dp))
+            Spacer(Modifier.width(12.dp))
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(title, color = tint, fontSize = 16.sp, lineHeight = 21.sp)
             if (subtitle.isNotBlank()) Text(subtitle, color = Muted, fontSize = 13.5.sp, lineHeight = 18.sp,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
-        if (value.isNotEmpty()) Text(value, Modifier.padding(start = 12.dp).widthIn(max = 170.dp), textAlign = TextAlign.End,
+        if (value.isNotEmpty()) Text(value, Modifier.padding(start = 12.dp).widthIn(max = 126.dp), textAlign = TextAlign.End,
             color = Muted, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (trailing != null) {
             Spacer(Modifier.width(8.dp))
@@ -66,19 +74,19 @@ fun NavigationRow(title: String, value: String = "", icon: Glyph? = null, subtit
 @Composable
 fun SwitchRow(title: String, checked: Boolean, subtitle: String = "", icon: Glyph? = null, enabled: Boolean = true,
     onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(enabled = enabled) { onChange(!checked) }.heightIn(min = 56.dp)
+    Row(Modifier.fillMaxWidth().toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = onChange).heightIn(min = 52.dp)
         .padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
         if (icon != null) {
             Symbol(icon, color = Paper, size = 21.dp)
-            Spacer(Modifier.width(15.dp))
+            Spacer(Modifier.width(12.dp))
         }
         Column(Modifier.weight(1f).alpha(if (enabled) 1f else .5f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(title, color = Paper, fontSize = 16.sp, lineHeight = 21.sp)
             if (subtitle.isNotBlank()) Text(subtitle, color = Muted, fontSize = 13.5.sp, lineHeight = 18.sp)
         }
         Spacer(Modifier.width(12.dp))
-        Switch(checked, null, enabled = enabled, colors = SwitchDefaults.colors(checkedThumbColor = Panel, checkedTrackColor = Accent,
-            uncheckedThumbColor = Muted, uncheckedTrackColor = Raised, uncheckedBorderColor = Line))
+        Switch(checked, null, enabled = enabled, colors = SwitchDefaults.colors(checkedThumbColor = Panel, checkedTrackColor = Paper,
+            uncheckedThumbColor = Paper, uncheckedTrackColor = Color(0xFF606060), uncheckedBorderColor = Color.Transparent))
     }
 }
 
@@ -108,7 +116,7 @@ fun FieldCard(label: String, value: String, change: (String) -> Unit, modifier: 
     trailing: (@Composable () -> Unit)? = null) {
     BasicTextField(value, change, modifier.fillMaxWidth(), singleLine = singleLine, minLines = minLines, maxLines = maxLines,
         keyboardOptions = keyboard, visualTransformation = hidden, cursorBrush = SolidColor(Accent),
-        textStyle = TextStyle(color = Paper, fontSize = 16.sp, lineHeight = 22.sp),
+        textStyle = TextStyle(fontFamily = KentoSans, color = Paper, fontSize = 16.sp, lineHeight = 22.sp),
         decorationBox = { field ->
             Row(Modifier.fillMaxWidth().surface(GroupShape, Card, outline = true)
                 .padding(start = 16.dp, end = if (trailing != null) 4.dp else 16.dp, top = 11.dp, bottom = 12.dp),
@@ -133,7 +141,7 @@ fun FieldCard(label: String, value: String, change: (String) -> Unit, modifier: 
 @Composable
 fun SearchField(query: String, change: (String) -> Unit, hint: String, modifier: Modifier = Modifier, color: Color = SurfaceHigh) {
     BasicTextField(query, change, modifier.fillMaxWidth(), singleLine = true, cursorBrush = SolidColor(Accent),
-        textStyle = TextStyle(color = Paper, fontSize = 15.5.sp, lineHeight = 20.sp),
+        textStyle = TextStyle(fontFamily = KentoSans, color = Paper, fontSize = 15.5.sp, lineHeight = 20.sp),
         keyboardOptions = KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
         decorationBox = { field ->
             Row(Modifier.fillMaxWidth().height(44.dp).surface(CircleShape, color).padding(start = 14.dp, end = 6.dp),

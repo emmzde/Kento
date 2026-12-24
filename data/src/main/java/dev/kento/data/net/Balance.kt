@@ -1,58 +1,75 @@
 package dev.kento.data.net
 
 import dev.kento.data.settings.ImageEndpoint
+import dev.kento.data.settings.OPENUNCENSORED_URL
 import dev.kento.data.settings.REFUSELESS_URL
 import dev.kento.data.settings.Settings
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.serialization.json.*
-import okhttp3.*
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import java.io.IOException
+import dev.kento.llm.Adapter
+import dev.kento.llm.Credit
+import dev.kento.llm.endpoint
+import dev.kento.llm.dashboardBalance
+import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.JsonElement
+import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.resume
 
-/** What a new request can still spend, in the provider's currency; [spent] is what this key has used, where told. */
+/** A key's remaining allowance in the unit the provider reports. */
 data class Balance(val amount: Double, val currency: String = "USD", val spent: Double? = null)
 
-/**
- * The two balances Kento can show: Refuseless `GET /v1/credits` (free, no hold) and OpenUncensored `GET /v1/credits`.
- * A few seconds each, only when the user opens the spending sheet. Null when the key is missing or the call fails.
- */
+private fun Credit.asBalance() = Balance(amount, unit, spent)
+
 class BalanceProbe(client: OkHttpClient, private val textBase: () -> String = { REFUSELESS_URL },
-    private val imageBase: () -> String = { dev.kento.data.settings.OPENUNCENSORED_URL }) {
+    private val imageBase: () -> String = { OPENUNCENSORED_URL }) {
     private val quick = client.newBuilder().callTimeout(6, TimeUnit.SECONDS).build()
 
-    suspend fun text(s: Settings): Balance? = if (s.apiKey.isBlank()) null else fetch(textBase() + "/credits", s.apiKey)
-    suspend fun images(endpoint: ImageEndpoint): Balance? =
-        if (!endpoint.configured) null else fetch(imageBase() + "/credits", endpoint.apiKey)
-
-    private suspend fun fetch(address: String, key: String): Balance? {
-        val target = address.toHttpUrlOrNull() ?: return null
-        val call = quick.newCall(Request.Builder().url(target).header("Accept", "application/json").apply { authorize(this, key) }.build())
-        val body = suspendCancellableCoroutine<String?> { cont ->
-            cont.invokeOnCancellation { call.cancel() }
-            call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) = cont.resume(null)
-                override fun onResponse(call: Call, response: Response) {
-                    cont.resume(runCatching { response.use { if (it.isSuccessful) it.peekBody(65_536).string() else null } }.getOrNull())
-                }
-            })
-        } ?: return null
-        return runCatching { readBalance(wireJson.parseToJsonElement(body)) }.getOrNull()
+    suspend fun text(s: Settings): Balance? {
+        val url = if (s.provider == "refuseless" && s.baseUrl == REFUSELESS_URL) textBase() else s.baseUrl
+        return fetch(s, url)
     }
-}
 
-private fun JsonElement?.amount(): Double? = (this as? JsonPrimitive)?.let { it.doubleOrNull ?: it.contentOrNull?.toDoubleOrNull() }
+    suspend fun images(endpoint: ImageEndpoint): Balance? {
+        if (!endpoint.configured) return null
+        val url = if (endpoint.provider == "openuncensored" && endpoint.baseUrl == OPENUNCENSORED_URL)
+            imageBase() else endpoint.baseUrl
+        return fetch(Settings(id = endpoint.connectionId, baseUrl = url, provider = endpoint.provider,
+            apiKey = endpoint.apiKey, proxy = endpoint.proxy), url)
+    }
 
-/**
- * Refuseless `{"object":"credits","available":41.3,"balance":42.5,"key_spent":3.18,"unit":"usd"}` (available is what
- * a new request can reserve; balance also counts the holds of requests in flight) and OpenUncensored
- * `{"object":"credits","data":{"remaining_usd":2.04}}`.
- */
-internal fun readBalance(root: JsonElement): Balance? {
-    val top = root as? JsonObject ?: return null
-    top["available"].amount()?.let { return Balance(it, (top["unit"] as? JsonPrimitive)?.contentOrNull?.uppercase() ?: "USD", top["key_spent"].amount()) }
-    val data = top["data"] as? JsonObject
-    (data?.get("remaining_usd") ?: top["remaining_usd"]).amount()?.let { return Balance(it) }
-    return null
+    private suspend fun fetch(s: Settings, address: String): Balance? {
+        if (s.needsReview || s.apiKey.isBlank() || !validBase(address)) return null
+        val adapter = Adapter(s.provider, s.compatibility.forModel(s.model))
+        val profile = adapter.profile
+        val explicitGateway = profile.engine in setOf("oneapi", "newapi", "litellm")
+        val path = when (s.provider) {
+            "refuseless", "openuncensored" -> "credits"
+            "deepseek" -> "user/balance"
+            // /credits requires a management key. Only read the user key's own limit here.
+            "openrouter" -> "key"
+            else -> profile.balancePath.ifBlank { when (profile.engine) {
+                "oneapi" -> "v1/dashboard/billing/subscription"
+                "newapi" -> "api/usage/token/"
+                "litellm" -> "key/info"
+                else -> return null
+            } }
+        }
+        val root = if (s.provider == "deepseek" || explicitGateway)
+            address.trimEnd('/').removeSuffix("/v1") else address
+        return try {
+            val http = quick.forConnection(s.proxy)
+            suspend fun get(relative: String): JsonElement {
+                val url = endpoint(root, relative).let {
+                    if (relative.endsWith('/')) it.newBuilder().addPathSegment("").build() else it
+                }
+                val req = authenticated(url, adapter, s.apiKey).header("Accept", "application/json").build()
+                return http.fetchJson(req, s, profile, limit = 65_536)
+            }
+            val value = get(path)
+            val result = if (path.trim('/').endsWith("dashboard/billing/subscription")) {
+                val usagePath = path.trimEnd('/').removeSuffix("subscription") + "usage"
+                dashboardBalance(value, get(usagePath), profile)
+            } else adapter.balance(value)
+            result?.asBalance()?.also { if (explicitGateway) RequestHistory.observeBalance(s, it) }
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) { null }
+    }
 }

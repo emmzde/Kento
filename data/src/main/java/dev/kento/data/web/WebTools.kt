@@ -45,6 +45,9 @@ class WebTools(private val access: SearchAccess, private val web: WebSettings,
     private val left = java.util.concurrent.atomic.AtomicInteger(totalBytes)
     private val read = java.util.concurrent.ConcurrentLinkedQueue<dev.kento.data.db.Source>()
     private val seen = java.util.concurrent.ConcurrentHashMap<String, String>()
+    internal val evidence = Evidence()
+    private val freshUrls = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    fun verifyReport(text: String, strict: Boolean = false): String = evidence.check(text, strict)
     /** Paid API searches left for this answer (see [WebSettings.paidSearches]). */
     private val paidLeft = java.util.concurrent.atomic.AtomicInteger(web.paidSearches)
     /** Completes when the paid search of this answer has its results, so parallel free searches can use its pages. */
@@ -71,6 +74,7 @@ class WebTools(private val access: SearchAccess, private val web: WebSettings,
 
     private val search = object : ChatTool {
         override val name = ToolNames.SEARCH
+        override val source = "search_web"
         override val timeoutMs = 25_000L
         override val parallel = true
         override val schema = functionSchema(name,
@@ -114,7 +118,7 @@ class WebTools(private val access: SearchAccess, private val web: WebSettings,
             val terms = searchTerms(text)
             val need = ((terms.size + 1) / 2).coerceAtLeast(1)
             if (!paid && paidDone.isActive) kotlinx.coroutines.withTimeoutOrNull(8_000) { paidDone.await() }
-            val known = if (paid) emptyList() else access.corpus().mapNotNull { page ->
+            val known = if (paid || live(freshness)) emptyList() else access.corpus().mapNotNull { page ->
                 val lower = (page.title + " " + page.text).lowercase()
                 val count = terms.count { it in lower }
                 if (count < need || query.domains.isNotEmpty() && query.domains.none { d -> page.url.contains(d) }) null
@@ -133,7 +137,11 @@ class WebTools(private val access: SearchAccess, private val web: WebSettings,
                 rankHits(results, listOf(searchTerms(query.text)), query.domains).map { it.hit }
             }.ifEmpty { hits.distinctBy { it.url } }).distinctBy { it.url }.take(if (many) 10 else 7)
             val now = today()
-            ranked.forEach { seen.putIfAbsent(it.url, it.title) }
+            ranked.forEach {
+                seen.putIfAbsent(it.url, it.title)
+                evidence.found(it.url)
+                if (live(freshness)) cleanUrl(it.url)?.let { address -> freshUrls += address.toString() }
+            }
             trail?.found(ranked)
             // The best results are opened right away and quoted around the query words. Most questions are settled
             // by these few lines, which saves a whole round (every round sends the conversation again).
@@ -145,10 +153,14 @@ class WebTools(private val access: SearchAccess, private val web: WebSettings,
             }
             val peeks = if (peek <= 0 || left.get() < 8_000) emptyMap() else coroutineScope {
                 relevant.take(peek).map { hit -> async {
-                    val page = withTimeoutOrNull(5_000) { access.peek(hit) }
+                    val page = withTimeoutOrNull(5_000) {
+                        if (live(freshness)) access.liveRead(hit, quick = true) else access.peek(hit)
+                    }
                     page?.takeIf { it.text.isNotBlank() }?.let { p ->
-                        trail?.read(hit.url, p.title.ifBlank { hit.title })
-                        hit.url to (focusedBlocks(p.text, text, PEEK_BYTES) to retrievedAt(p))
+                        val excerpt = focusedBlocks(p.text, text, PEEK_BYTES)
+                        evidence.read(hit.url, p.text)
+                        trail?.read(hit.url, p.title.ifBlank { hit.title }, excerpt, p.date)
+                        hit.url to (excerpt to retrievedAt(p))
                     }
                 } }.awaitAll().filterNotNull().toMap()
             }
@@ -179,6 +191,7 @@ class WebTools(private val access: SearchAccess, private val web: WebSettings,
 
     private val reader = object : ChatTool {
         override val name = ToolNames.READ
+        override val source = "read_webpage"
         override val timeoutMs = 35_000L
         override val parallel = true
         override val schema = functionSchema(name,
@@ -200,7 +213,11 @@ class WebTools(private val access: SearchAccess, private val web: WebSettings,
             if (room < 1_500) return ToolOutput(exhausted)
             val raw = args.text("url") ?: throw ToolRefusal("url is empty")
             val url = cleanUrl(raw) ?: throw ToolRefusal("url is not a valid http(s) address")
-            val page = try { access.read(SearchHit("", url.toString(), ""), "") }
+            val page = try {
+                val hit = SearchHit("", url.toString(), "")
+                if (hit.url in freshUrls) access.liveRead(hit, quick = false) ?: throw IOException("Page unavailable")
+                else access.read(hit, "")
+            }
             catch (e: IOException) {
                 return ToolOutput(buildJsonObject {
                     put("error", "Page unavailable or blocked")
@@ -210,7 +227,9 @@ class WebTools(private val access: SearchAccess, private val web: WebSettings,
             if (page.text.isBlank()) return ToolOutput(buildJsonObject { put("error", "Page unavailable or blocked") }.toString())
             val body = focusedBlocks(page.text, args.text("focus"), room)
             read += dev.kento.data.db.Source(page.title.ifBlank { url.host }, page.url)
-            trail?.read(page.url, page.title.ifBlank { url.host })
+            evidence.read(page.url, page.text)
+            evidence.read(url.toString(), page.text)
+            trail?.read(page.url, page.title.ifBlank { url.host }, body, page.date)
             val rest = page.text.length - body.length
             return ToolOutput(buildString {
                 if (page.title.isNotBlank()) appendLine("# " + page.title)
@@ -313,7 +332,7 @@ internal fun leadingBlocks(markdown: String, bytes: Int): String {
 }
 
 private val isoDate = Regex("""^(\d{4}-\d{2}-\d{2})""")
-private val relative = Regex("""(?i)^(\d+)\s+(minute|hour|day|week|month|year)s?\s+ago""")
+private val relative = Regex("""(?i)^(\d{1,4})\s+(minute|hour|day|week|month|year)s?\s+ago""")
 private val englishDates = listOf("MMM d, yyyy", "MMMM d, yyyy", "d MMM yyyy", "d MMMM yyyy").map { DateTimeFormatter.ofPattern(it, Locale.ENGLISH) }
 
 /**

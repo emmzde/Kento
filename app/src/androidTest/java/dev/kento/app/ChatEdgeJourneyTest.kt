@@ -30,14 +30,24 @@ class ChatEdgeJourneyTest {
         MockWebServer().use { server ->
             server.start()
             app.apiBase = server.url("/v1").toString()
-            runBlocking { app.settings.update { Settings(id = it.id, model = model, promptClock = false) } }
+            // The protocol now owns its timeout. Keep the 10 s fixture deadline (the production default
+            // is 120 s), long enough for the deliberately delayed rapid-send reply below.
+            runBlocking {
+                app.settings.update {
+                    Settings(id = it.id, model = model, promptClock = false,
+                        compatibility = dev.kento.llm.Compatibility(timeoutSeconds = 10))
+                }
+            }
             // A cold start opens a fresh chat; focusing the composer reveals the model chip.
             input.performClick()
             awaitText(model)
 
-            send.assertIsNotEnabled()
+            // The redesign shows the mic alone until there is something to submit.
+            ui.onNodeWithContentDescription("Включить микрофон").assertIsDisplayed()
+            send.assertDoesNotExist()
             input.performTextReplacement("   ")
-            send.assertIsNotEnabled()
+            send.assertDoesNotExist()
+            ui.onNodeWithContentDescription("Включить микрофон").assertIsDisplayed()
             assertEquals(0, server.requestCount)
             Log.i("KentoEdgeQA", "empty and whitespace input passed")
 
@@ -75,12 +85,12 @@ class ChatEdgeJourneyTest {
             val partial = event("Partial stream") + ": pending\n\n".repeat(100) + "data: [DONE]\n\n"
             failure(server, MockResponse().setHeader("Content-Type", "text/event-stream").setBody(partial)
                 .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY), "Disconnect mid-stream",
-                "Не удалось подключиться. Проверь сеть")
+                "Не удалось подключиться. Проверьте сеть")
             awaitText("Partial stream")
             failure(server, MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE), "Read timeout", "Провайдер не ответил вовремя", 16_000)
             failure(server, MockResponse().setHeader("Content-Type", "text/event-stream").setBody("data: {malformed}\n\n"),
-                "Invalid JSON", "Не удалось обработать данные. Проверь настройки подключения")
-            failure(server, MockResponse().setResponseCode(401), "Unauthorized", "Проверь API-ключ (HTTP 401)")
+                "Invalid JSON", "Неверный формат потока")
+            failure(server, MockResponse().setResponseCode(401), "Unauthorized", "Проверьте API-ключ (HTTP 401)")
             // A busy provider is asked three times in all (two quiet retries) before the error shows.
             failure(server, MockResponse().setResponseCode(429).setHeader("Retry-After", "0"), "Rate limited",
                 "Превышен лимит запросов (HTTP 429)", times = 3)

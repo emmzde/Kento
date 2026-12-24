@@ -35,7 +35,7 @@ internal fun codeReason(code: String?): String? = when (code) {
     "insufficient_credits_for_hold" -> tr("Кредитов мало для такого запроса. Пополните баланс или уменьшите «Максимум токенов ответа»")
     "key_budget_exceeded" -> tr("Исчерпан бюджет этого ключа")
     "key_daily_budget_exceeded" -> tr("Исчерпан дневной бюджет ключа")
-    "missing_api_key", "invalid_key", "key_revoked" -> tr("Проверь API-ключ")
+    "missing_api_key", "invalid_key", "key_revoked" -> tr("Проверьте API-ключ")
     "invalid_key_format" -> tr("Ключ не похож на ключ этого сервиса")
     "key_expired" -> tr("Срок действия ключа истёк")
     "email_unverified", "account_deleted", "member_inactive" -> tr("Аккаунт ключа недоступен")

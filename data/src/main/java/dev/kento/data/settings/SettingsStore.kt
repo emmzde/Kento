@@ -22,13 +22,22 @@ private const val OPENUNCENSORED_HOST = "api.openuncensored.com"
 internal fun decodeBook(clear: String): ProfileBook {
     val obj = bookJson.parseToJsonElement(clear).jsonObject
     val version = (obj["version"] as? JsonPrimitive)?.intOrNull ?: 0
-    return if (version >= BOOK_VERSION) bookJson.decodeFromJsonElement<ProfileBook>(obj).let { book ->
-        // One connection only; a hand-edited or merged book with more keeps the active one.
-        if (book.profiles.size == 1) book else book.replace(book.active)
-    } else migrateBook(obj)
+    return when {
+        version > BOOK_VERSION -> error("Unsupported settings format")
+        version == BOOK_VERSION -> bookJson.decodeFromJsonElement<ProfileBook>(obj).let { book ->
+            val valid = book.profiles.filter { it.id.isNotBlank() }.distinctBy { it.id }.ifEmpty { listOf(Settings()) }
+            book.copy(profiles = valid, activeId = book.activeId.takeIf { id -> valid.any { it.id == id } } ?: valid.first().id)
+        }
+        version == 2 -> bookJson.decodeFromJsonElement<ProfileBook>(obj).let { book ->
+            // v2 never had a mutable text or image base URL. Do not trust an injected field in a legacy export.
+            book.copy(profiles = listOf(book.active.copy(provider = "refuseless", baseUrl = REFUSELESS_URL)),
+                images = book.images.copy(provider = "openuncensored", baseUrl = OPENUNCENSORED_URL)).upgradeEndpoints()
+        }
+        else -> migrateBook(obj).upgradeEndpoints()
+    }
 }
 
-/** Whether a stored book predates the single Refuseless connection. */
+/** Whether a stored book predates the multi-account format. */
 internal fun legacyBook(clear: String): Boolean = runCatching {
     ((bookJson.parseToJsonElement(clear).jsonObject["version"] as? JsonPrimitive)?.intOrNull ?: 0) < BOOK_VERSION
 }.getOrDefault(false)
@@ -38,10 +47,10 @@ private fun JsonObject.text(key: String) = (this[key] as? JsonPrimitive)?.conten
 
 /**
  * Books before 0.6 held any number of OpenAI-compatible connections, each with its own address and key, and a
- * separate image API of any protocol. Now text goes to Refuseless and pictures to OpenUncensored, so the book becomes
- * one connection: the prompts and sampling of the active profile (they are the user's own words and
- * habits), the key, models and reasoning level of the profile that pointed at Refuseless, and for pictures the
- * OpenUncensored key from the old image API or from an old OpenUncensored chat profile. Version 0.1.1 stored a single
+ * separate image API of any protocol. Migrate the 0.6-compatible defaults and preserve additional 0.5 accounts
+ * at their original origins. Never reuse an arbitrary provider's key for the default connection. Keep the active
+ * profile's prompts and sampling, and carry over an OpenUncensored key only from its own image or chat endpoint.
+ * Version 0.1.1 stored a single
  * profile at the top level, always for Refuseless. The old message count `historyLimit` is not carried over: the chat
  * memory is a token budget now and starts at [HISTORY_TOKENS].
  */
@@ -75,7 +84,25 @@ internal fun migrateBook(obj: JsonObject): ProfileBook {
         generationModel = active.text("generationModel"), editModel = active.text("editModel"))
     fun <T> part(key: String, fallback: T, read: (JsonElement) -> T): T = obj[key]?.let { runCatching { read(it) }.getOrNull() } ?: fallback
     val memory = part("memory", MemorySettings()) { bookJson.decodeFromJsonElement<MemorySettings>(it) }
-    return ProfileBook(listOf(chat), chat.id,
+    // Keep additional 0.5 accounts at their own origin, not under the Refuseless credential.
+    val restored = if (legacy) emptyList() else raw.filter { it !== refuseless }.mapIndexedNotNull { index, item ->
+        val base = item.base()
+        if (!dev.kento.data.net.validBase(base) || base.isBlank()) return@mapIndexedNotNull null
+        val provider = when (host(base)) {
+            OPENUNCENSORED_HOST -> "openuncensored"
+            REFUSELESS_HOST -> "refuseless"
+            "openrouter.ai" -> "openrouter"
+            "api.openai.com" -> "openai"
+            "api.groq.com" -> "groq"
+            else -> "custom"
+        }
+        val id = item.text("id").takeUnless { it.isBlank() || it == chat.id } ?: "legacy-$index"
+        val old = bookJson.decodeFromJsonElement<Settings>(item)
+        old.copy(id = id, provider = provider, baseUrl = base, catalog = emptyList(), catalogLoaded = false,
+            efforts = old.efforts + item.text("effort").takeIf { it.isNotBlank() && old.model.isNotBlank() }
+                ?.let { mapOf(old.model to it) }.orEmpty())
+    }
+    return ProfileBook(listOf(chat) + restored, chat.id,
         web = part("web", WebSettings()) { bookJson.decodeFromJsonElement<WebSettings>(it) },
         // The chat model no longer saves facts itself (memory_write is gone): the background reader takes over.
         memory = memory.copy(background = true),
@@ -87,7 +114,7 @@ internal fun migrateBook(obj: JsonObject): ProfileBook {
 class SettingsStore(context: Context) {
     private val store = context.applicationContext.store
     private val field = stringPreferencesKey("encrypted_profile")
-    /** The encrypted book as it was before the 0.6 migration, kept once so nothing the user typed is lost. */
+    /** Preserve a single encrypted pre-migration copy until the owner explicitly resets all settings. */
     private val previous = stringPreferencesKey("encrypted_profile_v0")
     private val box = SecretBox()
     private val json = Json { encodeDefaults = true }
@@ -113,11 +140,11 @@ class SettingsStore(context: Context) {
     /** Forgets the broken key and the unreadable settings; the next save starts from clean defaults. */
     suspend fun reset() = withContext(Dispatchers.IO) {
         box.forget()
-        store.edit { it.remove(field) }
+        store.edit { it.remove(field); it.remove(previous) }
         unreadable.value = false
     }
-    /** The Refuseless connection with the user's prompts and models. */
-    val settings = profiles.map { it.active }
+    /** The effective chat configuration. Ephemeral keys for redaction and fallbacks are never serialized. */
+    val settings = profiles.map { it.forChat() }
     suspend fun updateBook(change: (ProfileBook) -> ProfileBook) = withContext(Dispatchers.IO) {
         // Saving over unreadable settings is a reset: the broken key cannot seal anything either.
         val resetting = unreadable.value

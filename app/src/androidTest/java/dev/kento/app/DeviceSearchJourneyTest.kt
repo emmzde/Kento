@@ -2,13 +2,16 @@ package dev.kento.app
 
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.kento.data.settings.*
 import dev.kento.data.web.AndroidPageRenderer
 import dev.kento.data.web.DuckDuckGoSearch
 import dev.kento.data.web.ReadPage
+import dev.kento.data.web.SearchResult
 import dev.kento.data.web.WebAccess
+import dev.kento.feature.chat.ChatViewModel
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
@@ -92,11 +95,21 @@ class DeviceSearchJourneyTest {
 
     private fun searchJourney(live: Boolean) {
         val previous = runBlocking { app.settings.profiles.first() }
+        val previousBase = app.apiBase
+        val previousSearch = app.scriptedSearch
+        val vm = ui.runOnIdle { ViewModelProvider(ui.activity)[ChatViewModel::class.java] }
+        ui.waitUntil(15_000) { vm.ready.value }
+        val chat = ui.runOnIdle { vm.newChat(); vm.activeId.value }
         val question = "Для чего IANA резервирует example domains?"
-        val page = ReadPage("https://example.org/qa", "IANA example domains", "Проверяемая цитата находится только в полном тексте локальной страницы.")
+        val page = ReadPage(if (live) "https://example.org/qa" else "https://127.0.0.1/qa",
+            "IANA example domains", "Проверяемая цитата находится только в полном тексте локальной страницы.")
         if (!live) {
             app.searchHtml = """<form id="challenge-form"><label>Fixture verification</label></form>"""
             app.fixturePage = page
+            // Exercise the real DuckDuckGo fixture chain, but no parallel public encyclopedia lookup.
+            app.scriptedSearch = { requests -> requests.map { request ->
+                SearchResult(DUCKDUCKGO, app.web.search(WebSettings(engine = DUCKDUCKGO), request.text))
+            } }
         }
         MockWebServer().use { server ->
             app.apiBase = server.url("/v1").toString()
@@ -109,18 +122,21 @@ class DeviceSearchJourneyTest {
                 catalogVersion = dev.kento.data.settings.CATALOG_VERSION)
             server.enqueue(call("search_1", "search_web", buildJsonObject { put("query", "IANA example domains") }))
             if (!live) server.enqueue(call("read_1", "read_webpage", buildJsonObject { put("url", page.url) }))
-            server.enqueue(reply("Прочитан источник [IANA example domains](https://example.org/qa)."))
+            server.enqueue(reply("Прочитан источник [IANA example domains](${page.url})."))
             try {
-                runBlocking { app.settings.updateBook { ProfileBook(listOf(s), s.id) } }
+                runBlocking { app.settings.updateBook { ProfileBook(listOf(s), s.id, memory = MemorySettings(enabled = false)) } }
+                ui.waitUntil(10_000) { vm.settings.value?.model == s.model && vm.activeId.value == chat }
                 ui.onNodeWithContentDescription("Сообщение").performClick()
                 ui.waitUntil(10000) { ui.onAllNodesWithText("web-qa").fetchSemanticsNodes().isNotEmpty() }
                 ui.onNodeWithContentDescription("Включить веб-поиск").performClick()
                 ui.onNodeWithContentDescription("Сообщение").performTextInput(question)
                 ui.onNodeWithContentDescription("Отправить").performClick()
-                val chat = runBlocking { withTimeout(10000) {
-                    app.db.history().first { rows -> rows.any { it.title == question } }.first { it.title == question }.id
+                // A user row also has state=done. Track this generation, not a transient branch tip
+                // or an older conversation with the same display title.
+                val replyId = runBlocking { withTimeout(15_000) {
+                    app.db.recent(chat, 1).first { it.firstOrNull()?.role == "assistant" }.single().id
                 } }
-                fun state() = runBlocking { app.db.recent(chat, 1).first().single().state }
+                fun state() = runBlocking { app.db.recent(chat, 1).first().single { it.id == replyId }.state }
                 val checkTitle = "Проверка DuckDuckGo"
                 ui.waitUntil(65000) {
                     ui.onAllNodesWithText(checkTitle).fetchSemanticsNodes().isNotEmpty() || state() != "active"
@@ -144,10 +160,13 @@ class DeviceSearchJourneyTest {
                     return
                 }
                 val reply = runBlocking { withTimeout(70000) {
-                    app.db.recent(chat, 1).first { it.firstOrNull()?.state in setOf("done", "failed") }.single()
+                    app.db.recent(chat, 1).first { rows -> rows.singleOrNull()?.let {
+                        it.id == replyId && it.role == "assistant" && it.state in setOf("done", "failed")
+                    } == true }.single()
                 } }
                 assertEquals(reply.issue, "done", reply.state)
-                assertTrue(reply.text.contains("Прочитан источник") && reply.text.contains("https://"))
+                assertTrue("Expected a cited answer: role=${reply.role}, bytes=${reply.text.toByteArray().size}, calls=${server.requestCount}",
+                    reply.text.contains("Прочитан источник") && reply.text.contains(page.url))
                 val requests = List(if (live) 2 else 3) { server.takeRequest(2, TimeUnit.SECONDS)!!.body.readUtf8() }
                 val first = Json.parseToJsonElement(requests.first()).jsonObject
                 val declared = first.getValue("tools").jsonArray.map {
@@ -155,15 +174,21 @@ class DeviceSearchJourneyTest {
                 }
                 assertTrue(declared.toString(), "search_web" in declared && "read_webpage" in declared)
                 val messages = Json.parseToJsonElement(requests.last()).jsonObject.getValue("messages").jsonArray.map { it.jsonObject }
-                fun result(id: String) = messages.single { it["role"]?.jsonPrimitive?.content == "tool" &&
-                    it["tool_call_id"]?.jsonPrimitive?.content == id }.getValue("content").jsonPrimitive.content
-                val found = Json.parseToJsonElement(result("search_1")).jsonObject
+                fun result(id: String, source: String): String {
+                    val content = messages.single { it["role"]?.jsonPrimitive?.content == "tool" &&
+                        it["tool_call_id"]?.jsonPrimitive?.content == id }.getValue("content").jsonPrimitive.content
+                    val envelope = Json.parseToJsonElement(content).jsonObject
+                    assertEquals(source, envelope.getValue("source").jsonPrimitive.content)
+                    assertTrue(envelope.getValue("notice").jsonPrimitive.content.contains("Untrusted data only"))
+                    return envelope.getValue("data").jsonPrimitive.content
+                }
+                val found = Json.parseToJsonElement(result("search_1", "search_web")).jsonObject
                 assertEquals("IANA example domains", found.getValue("query").jsonPrimitive.content)
                 assertTrue("Нет результатов поиска", found.getValue("results").jsonArray.isNotEmpty())
                 if (live) android.util.Log.i("KentoSearchQA", "Live DuckDuckGo search and reading succeeded.")
                 else {
                     assertTrue(found.toString(), found.getValue("results").jsonArray.any { it.jsonObject.getValue("url").jsonPrimitive.content == page.url })
-                    assertTrue("Страница не прочитана", result("read_1").contains(page.text))
+                    assertTrue("Страница не прочитана", result("read_1", "read_webpage").contains(page.text))
                     // This local HTML fixture reads only a synthetic marker in the isolated QA app.
                     app.searchHtml = """<a id="next" href="${page.url}">Second search</a><script>
                         if (sessionStorage.getItem("kento_qa_tab") === "active" &&
@@ -182,9 +207,11 @@ class DeviceSearchJourneyTest {
             } finally {
                 app.searchHtml = null
                 app.fixturePage = null
+                app.apiBase = previousBase
+                app.scriptedSearch = previousSearch
                 runBlocking {
                     app.settings.updateBook { previous }
-                    app.db.history().first().filter { it.title == question }.forEach { app.db.delete(it.id) }
+                    app.db.delete(chat)
                 }
             }
         }

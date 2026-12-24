@@ -69,14 +69,17 @@ import java.util.concurrent.atomic.AtomicLong
  * 0.30 by default, for all variants together).
  */
 class ConversationBenchLiveTest {
-    private val dotEnv: Map<String, String> = listOf(File(".env"), File("../.env")).firstOrNull(File::exists)?.readLines().orEmpty()
-        .filter { '=' in it && !it.trimStart().startsWith("#") }
-        .associate { it.substringBefore('=').trim() to it.substringAfter('=').trim().split(Regex("\\s+")).first() }
+    private val dotEnv: Map<String, String> by lazy {
+        check(System.getenv("KENTO_BENCH") == "1")
+        listOf(File(".env"), File("../.env")).firstOrNull(File::exists)?.readLines().orEmpty()
+            .filter { '=' in it && !it.trimStart().startsWith("#") }
+            .associate { it.substringBefore('=').trim() to it.substringAfter('=').trim().split(Regex("\\s+")).first() }
+    }
     private fun env(name: String) = System.getenv(name)?.takeIf(String::isNotBlank) ?: dotEnv[name].orEmpty()
     private fun list(name: String, default: String) = (System.getenv(name)?.takeIf(String::isNotBlank) ?: default)
         .split(',').map(String::trim).filter(String::isNotEmpty)
 
-    private val out = File(System.getenv("KENTO_BENCH_OUT") ?: "build/conversation").apply { mkdirs() }
+    private val out by lazy { File(System.getenv("KENTO_BENCH_OUT") ?: "build/conversation").apply { mkdirs() } }
     private val api = Provider()
     private val budget = System.getenv("KENTO_BENCH_BUDGET")?.toDoubleOrNull() ?: 0.30
     private val spent = AtomicLong()

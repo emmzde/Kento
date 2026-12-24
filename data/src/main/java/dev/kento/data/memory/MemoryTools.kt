@@ -18,6 +18,7 @@ private val day = DateTimeFormatter.ofPattern("yyyy-MM-dd")
  */
 class MemoryTools(private val memory: MemoryDao,
     private val zone: ZoneId = ZoneId.systemDefault(),
+    private val access: MemoryPolicy? = null,
     /**
      * The chat and the oldest of its messages the request carries word for word, read when the tool runs: that part
      * is already in front of the model, the summarized part before it is not, so only the latter is quoted. This
@@ -63,6 +64,7 @@ class MemoryTools(private val memory: MemoryDao,
                 .filter { it.second > 0 }.sortedByDescending { it.second }.take(10)
             val summaryOrder = summaryRanks.withIndex().associate { it.value.first to it.index }
             val summaries = (if (summaryRanks.isEmpty()) emptyList() else memory.summaries(summaryRanks.map { it.first }))
+                .filter { access?.mayRecall(it.assistantId, it.memoryMode) != false }
                 .filterNot { visible != null && it.chatId == visible.first }
                 .sortedBy { summaryOrder[it.id] }.take(2).map { row ->
                     "[Date: ${date(row.createdAt)}] Topic: ${row.title} Content (summary of that chat): ${excerpt(row.text, terms, 1200)}"
@@ -75,6 +77,7 @@ class MemoryTools(private val memory: MemoryDao,
                 .filter { it.second > 0 }.sortedByDescending { it.second }.take(60)
             val score = scored.toMap()
             val quotes = (if (scored.isEmpty()) emptyList() else memory.recalled(scored.map { it.first }))
+                .filter { access?.mayRecall(it.assistantId, it.memoryMode) != false }
                 .filterNot { visible != null && it.chatId == visible.first && it.id >= visible.second }
                 .sortedByDescending { (score[it.id] ?: 0.0) * (if (it.role == "user") 1.25 else 1.0) }
                 .distinctBy { it.chatId }.take(5).map { row ->

@@ -64,14 +64,11 @@ class DesignShowcaseTest {
     private fun shot(name: String) {
         ui.waitForIdle()
         Thread.sleep(700)
-        val bitmap = instrument.uiAutomation.takeScreenshot() ?: return
+        val bitmap = checkNotNull(instrument.uiAutomation.takeScreenshot()) { "Screenshot unavailable: $name" }
         val dir = File(app.getExternalFilesDir(null), "shots").apply { mkdirs() }
         File(dir, "$name.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
         bitmap.recycle()
     }
-
-    private fun stream(vararg events: String) = MockResponse().setHeader("Content-Type", "text/event-stream")
-        .setBody(events.joinToString("") { "data: $it\n\n" } + "data: [DONE]\n\n")
 
     private fun ask(text: String) {
         ui.onNodeWithContentDescription("Сообщение").performClick()
@@ -136,13 +133,67 @@ class DesignShowcaseTest {
         server.dispatcher = QueueDispatcher()
     }
 
+    @Test fun captureRecorder() {
+        Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("voiceShot") == "true")
+        instrument.uiAutomation.grantRuntimePermission(app.packageName, android.Manifest.permission.RECORD_AUDIO)
+        val previous = vm.voice.cloud
+        try {
+            // On a silent emulator no Whisper download or external transcription is needed.
+            vm.voice.cloud = SpeechEndpoint(server.url("/v1").toString(), model = "whisper")
+            val input = ui.onNodeWithContentDescription("Сообщение")
+            input.performClick()
+            input.performTextInput("Черновик")
+            ui.onNodeWithContentDescription("Включить микрофон").performClick()
+            ui.waitUntil(5000) { ui.onAllNodesWithContentDescription("Отменить диктовку").fetchSemanticsNodes().isNotEmpty() }
+            shot("00-voice")
+            ui.onNodeWithContentDescription("Отменить диктовку").performClick()
+            ui.waitForIdle()
+            Assert.assertEquals("Черновик", vm.input.value)
+            Assert.assertFalse(vm.voice.listening)
+        } finally {
+            ui.runOnIdle { vm.voice.cancel(); vm.voice.cloud = previous }
+        }
+    }
+
+    @Test fun captureComposer() {
+        shot("00-home")
+        val input = ui.onNodeWithContentDescription("Сообщение")
+        input.performClick()
+        shot("00-input")
+        input.performTextInput("Привет! Чем займёмся сегодня?")
+        shot("00-draft")
+        ui.onNodeWithContentDescription("Прикрепить").performClick()
+        ui.waitUntil(5000) { ui.onAllNodesWithText("Фото").fetchSemanticsNodes().isNotEmpty() }
+        shot("00-attachments")
+        dismissAttachmentSheet()
+        ui.waitUntil(5000) { ui.onAllNodesWithText("Фото").fetchSemanticsNodes().isEmpty() }
+        ui.onNodeWithContentDescription("История чатов").performClick()
+        shot("00-history")
+        ui.onNodeWithContentDescription("Настройки").performClick()
+        ui.waitUntil(10000) { ui.onAllNodesWithText("Цвет сообщений").fetchSemanticsNodes().isNotEmpty() }
+        shot("00-settings")
+    }
+
     @Test fun captureRedesign() {
         val thinking = "Пользователь просит коротко. Нужно объяснить, почему чёрный цвет на OLED экономит энергию.\\nКаждый пиксель светится сам, значит чёрный — это выключенный пиксель."
         val answer = "**OLED** — экран, в котором каждый пиксель светится сам.\\n\\nПоэтому чёрный цвет на нём — это просто выключенные пиксели:\\n\\n- глубокий чёрный без подсветки;\\n- меньше расход батареи на тёмных темах;\\n- высокая контрастность."
-        server.enqueue(stream("""{"choices":[{"delta":{"reasoning_content":"$thinking"}}]}""", """{"choices":[{"delta":{"content":"$answer"}}]}"""))
+        // Capture the clean streaming state as well as the retry/error pair below. SSE comments
+        // stretch the first event without changing the content displayed by the app.
+        val firstEvent = """{"choices":[{"delta":{"reasoning_content":"$thinking"}}]}"""
+        val lastEvent = """{"choices":[{"delta":{"content":"$answer"}}]}"""
+        server.enqueue(MockResponse().setHeader("Content-Type", "text/event-stream")
+            .setBody("data: $firstEvent\n\n:" + " ".repeat(3200) + "\n\ndata: $lastEvent\n\ndata: [DONE]\n\n")
+            .throttleBody(800, 1, TimeUnit.SECONDS))
         ask("Привет! Коротко: почему тёмная тема экономит батарею на OLED?")
+        ui.waitUntil(15_000) { ui.onAllNodesWithText("Думает…").fetchSemanticsNodes().isNotEmpty() }
+        shot("01-thinking-ready")
         idle()
         ui.waitUntil(10000) { ui.onAllNodesWithText("Мысли модели").fetchSemanticsNodes().isNotEmpty() }
+        ui.waitUntil(10_000) {
+            ui.onAllNodesWithText("высокая контрастность", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        hideKeyboard()
+        shot("01-chat-ready")
         // Three refusals: the first try and both automatic retries.
         repeat(3) { server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AT_START)) }
         ask("А на LCD так же?")
@@ -157,7 +208,7 @@ class DesignShowcaseTest {
             .setBody("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Сравниваю подсветку LCD и пиксели OLED.\\nНа LCD подсветка горит всегда, даже на чёрном.\"}}]}\n\n" +
                 ":" + " ".repeat(4000) + "\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"На LCD подсветка горит всегда.\"}}]}\n\ndata: [DONE]\n\n")
             .throttleBody(400, 1, TimeUnit.SECONDS))
-        ask("Проверь ещё раз")
+        ask("Проверьте ещё раз")
         ui.waitUntil(10000) { ui.onAllNodesWithText("Думает…").fetchSemanticsNodes().isNotEmpty() }
         shot("03-thinking")
         idle()
@@ -166,7 +217,7 @@ class DesignShowcaseTest {
         ui.waitUntil(5000) { ui.onAllNodesWithText("Открыть камеру").fetchSemanticsNodes().isNotEmpty() }
         Thread.sleep(600)
         shot("04-attach-sheet")
-        androidx.test.uiautomator.UiDevice.getInstance(instrument).pressBack()
+        dismissAttachmentSheet()
         ui.waitUntil(5000) { ui.onAllNodesWithText("Открыть камеру").fetchSemanticsNodes().isEmpty() }
 
         val photo = fixture("Закат.jpg")
@@ -213,8 +264,20 @@ class DesignShowcaseTest {
         ui.waitUntil(5000) { ui.onAllNodesWithText("API-ключ").fetchSemanticsNodes().isNotEmpty() }
         shot("09-connection")
         ui.onNodeWithContentDescription("Назад").performClick()
-        ui.onNodeWithText("Веб-поиск").performClick()
+        ui.onNodeWithText("Веб-поиск").performScrollTo().performClick()
         ui.waitUntil(5000) { ui.onAllNodesWithText("Поисковик").fetchSemanticsNodes().isNotEmpty() }
         shot("10-web-search")
+    }
+
+    // Back can stop at the IME or the partial anchor. Use the sheet's own hide-and-select path;
+    // the web search switch is local to this draft. Restore it before taking another shot or sending.
+    private fun dismissAttachmentSheet() {
+        val original = vm.search.value
+        ui.onNodeWithText("Веб-поиск").performClick()
+        ui.waitUntil(10_000) {
+            vm.search.value != original && ui.onAllNodesWithText("Фото").fetchSemanticsNodes().isEmpty()
+        }
+        ui.runOnIdle { vm.toggleSearch() }
+        Assert.assertEquals(original, vm.search.value)
     }
 }

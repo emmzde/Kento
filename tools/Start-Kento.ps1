@@ -33,12 +33,11 @@ do {
     Start-Sleep -Seconds 2
 } while ($true)
 $apk = Join-Path $projectDir 'app\build\outputs\apk\preview\app-preview.apk'
-if (-not (Test-Path -LiteralPath $apk)) {
-    & (Join-Path $projectDir 'gradlew.bat') -p $projectDir :app:assemblePreview
-    if ($LASTEXITCODE) { throw 'Android build failed.' }
-}
+# Let Gradle reuse up-to-date tasks, not an arbitrary pre-existing APK from an older checkout.
+& (Join-Path $projectDir 'gradlew.bat') -p $projectDir '-Pkento.skipSigning=true' :app:assemblePreview
+if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $apk)) { throw 'Android preview build failed.' }
 & $adb -s $serial install -r $apk
-if ($LASTEXITCODE) { throw 'Could not install Kento.' }
+if ($LASTEXITCODE) { throw 'Could not install the preview. If a signed release is installed, keep its data and choose a separate emulator.' }
 & $adb -s $serial shell am start -n dev.kento.app/.MainActivity
 if ($LASTEXITCODE) { throw 'Could not open Kento.' }
 

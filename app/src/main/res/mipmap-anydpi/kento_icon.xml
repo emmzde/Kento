@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/kento_icon_background" />
+    <foreground>
+        <inset android:inset="11%">
+            <bitmap android:src="@drawable/kento_wordmark" android:filter="true" />
+        </inset>
+    </foreground>
+    <!-- The foreground includes white padding. The existing transparent wordmark is
+         the same shape, positioned at its 56% by 19% footprint for themed launchers. -->
+    <monochrome>
+        <inset android:insetLeft="22%" android:insetRight="22%"
+            android:insetTop="40%" android:insetBottom="41%">
+            <bitmap android:src="@drawable/kento_wordmark_mask" android:filter="true" />
+        </inset>
+    </monochrome>
+</adaptive-icon>

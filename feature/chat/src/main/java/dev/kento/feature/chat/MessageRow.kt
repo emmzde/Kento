@@ -3,10 +3,12 @@ package dev.kento.feature.chat
 import dev.kento.core.text.tr
 
 import android.content.Intent
+import android.os.SystemClock
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
@@ -21,6 +23,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -37,21 +40,25 @@ import kotlinx.coroutines.flow.first
 
 @Composable
 internal fun MessageRow(row: Message, live: StateFlow<DraftReply?>, progress: StateFlow<String>, retry: (() -> Unit)?,
-    edit: (() -> Unit)? = null, trail: StateFlow<LiveTrail?> = kotlinx.coroutines.flow.MutableStateFlow(null), skip: () -> Unit = {}) {
+    edit: (() -> Unit)? = null, trail: StateFlow<LiveTrail?> = kotlinx.coroutines.flow.MutableStateFlow(null), skip: () -> Unit = {},
+    compare: (() -> Unit)? = null, again: (() -> Unit)? = null, vm: ChatViewModel? = null) {
     if (row.role == "user") {
         // A tap on the bubble shows "copy" and "edit" under it, as in ChatGPT; another tap hides them.
         var actions by rememberSaveable(row.id) { mutableStateOf(false) }
-        Column(Modifier.fillMaxWidth().padding(start = 56.dp), horizontalAlignment = Alignment.End) {
+        Column(Modifier.fillMaxWidth().wrapContentWidth(Alignment.End).fillMaxWidth(.79f), horizontalAlignment = Alignment.End) {
             val bubbleShape = RoundedCornerShape(22.dp)
-            Text(row.text, Modifier.clip(bubbleShape).background(LocalBubble.current.fill)
+            Text(row.text.ifBlank { tr("Вложения") }, Modifier.widthIn(max = 460.dp).clip(bubbleShape).background(LocalBubble.current.fill)
                 .then(if (LocalGlass.current) Modifier.glass(bubbleShape) else Modifier)
                 .clickable(role = Role.Button) { actions = !actions }
                 .padding(horizontal = 16.dp, vertical = 10.dp), color = Paper, fontSize = 16.5.sp, lineHeight = 23.sp)
             AnimatedVisibility(actions, enter = fadeIn(tween(180)) + expandVertically(), exit = fadeOut(tween(100)) + shrinkVertically()) {
                 Row(Modifier.offset(x = 8.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    CopyAction(row.text, tr("Скопировать сообщение"))
+                    if (row.text.isNotEmpty()) CopyAction(row.text, tr("Скопировать сообщение"))
                     if (edit != null) IconButton(onClick = { actions = false; edit() }, modifier = Modifier.size(40.dp)) {
                         Symbol(Glyph.Edit, tr("Изменить сообщение"), Muted, 18.dp)
+                    }
+                    if (compare != null) IconButton(onClick = { actions = false; compare() }, modifier = Modifier.size(40.dp)) {
+                        Symbol(Glyph.Spark, tr("Сравнить ответы"), Muted, 18.dp)
                     }
                 }
             }
@@ -74,6 +81,12 @@ internal fun MessageRow(row: Message, live: StateFlow<DraftReply?>, progress: St
     }
     val research = liveTrail ?: saved
     var sheet by remember { mutableStateOf(false) }
+    // Allocate popup/transition state only on the first press, but keep the exit animation thereafter.
+    var actions by remember(row.id) { mutableStateOf<Boolean?>(null) }
+    var details by remember(row.id) { mutableStateOf(false) }
+    var selectingText by remember(row.id) { mutableStateOf(false) }
+    if (details) ReplyDetails(vm, row) { details = false }
+    if (selectingText) SelectReplyText(answer) { selectingText = false }
     // The text written before the first search (what the model is going to check) stays above the search line.
     val split = research?.at?.takeIf { research.queries.isNotEmpty() && it >= 0 }?.coerceAtMost(answer.length)
     val before = if (split != null) answer.substring(0, split) else answer
@@ -82,16 +95,21 @@ internal fun MessageRow(row: Message, live: StateFlow<DraftReply?>, progress: St
     // thoughts line says so.
     val searching = active && split != null && step.isNotBlank()
     val pondering = active && (answer.isBlank() || split != null && after.isBlank() && step.isBlank())
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    SourceLinks(research) {
+    val longPress = if (active) Modifier else Modifier.pointerInput(row.id) {
+        detectTapGestures(onLongPress = { actions = true })
+    }
+    Column(Modifier.fillMaxWidth().then(longPress), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (thoughts.isNotBlank()) Thoughts(row.id, thoughts, thinking = pondering)
-        if (before.isNotBlank()) SelectionContainer {
-            if (typing) StreamingMarkdown(before.trimEnd())
+        if (before.isNotBlank()) {
+            if (typing) StreamingMarkdown(before.trimEnd(), target)
             else Markdown(before.trimEnd())
         }
-        if (split != null && research != null) SearchLine(research, searching, skip.takeIf { searching }) { sheet = true }
-        if (after.isNotBlank()) SelectionContainer {
-            if (typing) StreamingMarkdown(after.trimStart())
-            else Markdown(after.trimStart())
+        if (split != null) SearchLine(research, searching, skip.takeIf { searching }) { sheet = true }
+        if (after.isNotBlank()) {
+            val body = after.trimStart()
+            if (typing) StreamingMarkdown(body, target, answer.length - body.length)
+            else Markdown(body)
         }
         if (sheet && research != null) SourcesSheet(research) { sheet = false }
         when (row.state) {
@@ -103,14 +121,16 @@ internal fun MessageRow(row: Message, live: StateFlow<DraftReply?>, progress: St
             "active" -> if (thoughts.isBlank() && (answer.isEmpty() && split == null || split != null && pondering)) {
                 Row(Modifier.heightIn(min = 26.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Dots()
                     AnimatedContent(step, transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(120)) }, label = "step") {
-                        Text(it, color = Muted, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (it.isBlank()) Box(Modifier.semantics { contentDescription = tr("Kento думает") }) {
+                            Shimmer(tr("Обдумывание"))
+                        }
+                        else Text(it, color = Muted, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
         }
-        AnimatedVisibility(!active && (answer.isNotEmpty() || retry != null),
+        AnimatedVisibility(!active,
             enter = fadeIn(tween(260, 120)), exit = fadeOut(tween(80))) {
             Row(Modifier.fillMaxWidth().offset(x = (-10).dp), horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalAlignment = Alignment.CenterVertically) {
@@ -121,12 +141,29 @@ internal fun MessageRow(row: Message, live: StateFlow<DraftReply?>, progress: St
                 if (retry != null) IconButton(onClick = retry, modifier = Modifier.size(40.dp)) {
                     Symbol(Glyph.Refresh, tr("Повторить ответ"), Muted, 18.dp)
                 }
+                Box {
+                    IconButton(onClick = { actions = true }, modifier = Modifier.size(40.dp)) {
+                        Symbol(Glyph.More, tr("Действия с ответом"), Muted, 18.dp)
+                    }
+                    if (actions != null) DropdownMenu(actions == true, { actions = false }, containerColor = menuColor, shape = RoundedCornerShape(22.dp)) {
+                        DropdownMenuItem(text = { Text(tr("Подробности ответа")) },
+                            leadingIcon = { Symbol(Glyph.Info) }, onClick = { actions = false; details = true })
+                        if (answer.isNotEmpty()) {
+                            VoiceReadAction(row.text) { actions = false }
+                            DropdownMenuItem(text = { Text(tr("Выделить текст")) },
+                                leadingIcon = { Symbol(Glyph.Copy) }, onClick = { actions = false; selectingText = true })
+                        }
+                        if (again != null) DropdownMenuItem(text = { Text(tr("Повторить ответ")) },
+                            leadingIcon = { Symbol(Glyph.Refresh) }, onClick = { actions = false; again() })
+                    }
+                }
                 if (research != null && research.visits.isNotEmpty()) {
                     Spacer(Modifier.weight(1f))
                     Box(Modifier.offset(x = 10.dp)) { SourcesButton(research) { sheet = true } }
                 }
             }
         }
+    }
     }
 }
 
@@ -137,6 +174,19 @@ private fun ShareAction(text: String) {
         val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
         runCatching { context.startActivity(Intent.createChooser(send, null)) }
     }, modifier = Modifier.size(40.dp)) { Symbol(Glyph.Share, tr("Поделиться ответом"), Muted, 18.dp) }
+}
+
+internal data class ThoughtLine(val offset: Int, val text: String)
+
+/** Find the range in the original stream; trimEnd() on the full transcript copies every earlier line. */
+internal fun latestThought(text: String): ThoughtLine {
+    var end = text.length
+    while (end > 0 && text[end - 1].isWhitespace()) end--
+    if (end == 0) return ThoughtLine(0, "")
+    val offset = text.lastIndexOf('\n', end - 1) + 1
+    var start = offset
+    while (start < end && text[start].isWhitespace()) start++
+    return ThoughtLine(offset, text.substring(start, end))
 }
 
 /**
@@ -158,9 +208,11 @@ private fun Thoughts(id: Long, thoughts: String, thinking: Boolean) {
             Box(Modifier.width(1.5.dp).fillMaxHeight().clip(CircleShape).background(Line))
             SelectionContainer { Text(thoughts.trim(), Modifier.padding(start = 14.dp), color = Muted, fontSize = 14.5.sp, lineHeight = 22.sp) }
         } else if (thinking) {
-            val last = remember(thoughts) { thoughts.trimEnd().substringAfterLast('\n').trim() }
-            AnimatedContent(last, transitionSpec = { fadeIn(tween(260)) togetherWith fadeOut(tween(160)) }, label = "latest") {
-                Text(it, Modifier.padding(top = 2.dp), color = Muted.copy(alpha = .6f), fontSize = 14.sp, lineHeight = 20.sp,
+            val last = remember(thoughts) { latestThought(thoughts) }
+            // Update tokens in place. Only a new non-blank line fades over its predecessor.
+            AnimatedContent(last, contentKey = { it.offset },
+                transitionSpec = { fadeIn(tween(260)) togetherWith fadeOut(tween(160)) }, label = "latest") {
+                Text(it.text, Modifier.padding(top = 2.dp), color = Muted.copy(alpha = .6f), fontSize = 14.sp, lineHeight = 20.sp,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         }
@@ -176,7 +228,7 @@ internal fun Shimmer(text: String) {
     val brush = Brush.linearGradient(listOf(Muted.copy(alpha = .55f), Paper, Muted.copy(alpha = .55f)),
         start = androidx.compose.ui.geometry.Offset(x * band * 1.4f - band, 0f),
         end = androidx.compose.ui.geometry.Offset(x * band * 1.4f, 0f))
-    Text(text + "…", style = TextStyle(brush = brush, fontSize = 15.sp))
+    Text(text + "…", style = TextStyle(brush = brush, fontFamily = KentoSans, fontSize = 16.sp))
 }
 
 /**
@@ -190,23 +242,26 @@ internal fun smoothed(target: String, live: Boolean): String {
     if (live) wasLive = true
     if (!wasLive) return target
     val latest by rememberUpdatedState(target)
-    val streaming by rememberUpdatedState(live)
     var count by remember { mutableIntStateOf(0) }
-    // Restarts whenever the reply goes live again (a retry reuses the same message and starts from empty text).
+    // Changing live cancels the suspended wait too. Once drained, release the smoothing state so
+    // subsequent edits to a historical row render immediately and a retry can start from zero.
     LaunchedEffect(live) {
+        val from = count
+        val finishedAt = if (live) 0L else SystemClock.elapsedRealtime()
         while (true) {
             if (count >= latest.length) {
                 count = latest.length
-                if (!streaming) break
+                if (!live) {
+                    wasLive = false
+                    break
+                }
                 // Nothing to show yet: sleep until more text arrives (no frames, so the screen and tests stay idle).
-                androidx.compose.runtime.snapshotFlow { latest.length != count || !streaming }.first { it }
+                snapshotFlow { latest.length != count }.first { it }
                 continue
             }
-            androidx.compose.runtime.withFrameMillis { }
-            // A steady pace that drains a burst over about half a second instead of dumping it in a few frames;
-            // a large backlog (a long text released at once) still catches up within a second or two.
-            val backlog = latest.length - count
-            count += (backlog / 24).coerceIn(if (backlog > 2_000) 40 else 1, 80)
+            withFrameMillis { }
+            val elapsed = if (live) 0L else SystemClock.elapsedRealtime() - finishedAt
+            count = nextVisibleCount(count, latest.length, live, from, elapsed)
         }
     }
     var end = count.coerceAtMost(latest.length)

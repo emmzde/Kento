@@ -27,8 +27,13 @@ fun interface PageRenderer {
 internal class PageReader(private val client: OkHttpClient, private val cache: WebCache, private val renderer: PageRenderer?) {
     private val pace = HostPace()
 
-    suspend fun read(hit: SearchHit): ReadPage {
+    suspend fun read(hit: SearchHit, fresh: Boolean = false): ReadPage {
         val url = cleanUrl(hit.url) ?: throw ProviderIssue(tr("Неверный адрес страницы"))
+        if (fresh) {
+            val page = readAt(url)
+            return page.copy(title = page.title.ifBlank { hit.title }, date = page.date ?: hit.date,
+                retrieved = System.currentTimeMillis())
+        }
         // Twenty minutes: long enough for one research session to reuse a page, short enough for live figures.
         val page = cache.cached<ReadPage>("page", url.toString(), 300, 20 * 60_000L) {
             val fetched = System.currentTimeMillis()
@@ -153,10 +158,42 @@ private val extraBlankLines = Regex("\\n{3,}")
 
 /** Plain-text pages: collapse whitespace into paragraphs and keep whole paragraphs up to the cache limit. */
 private fun normalizePageText(text: String): String =
-    leadingBlocks(text.replace(pageWhitespace, " ").replace(emptyLines, "\n\n").trim(), PAGE_LIMIT)
+    leadingBlocks(text.replace(invisible, "").replace(pageWhitespace, " ").replace(emptyLines, "\n\n").trim(), PAGE_LIMIT)
 
 /** Markdown keeps code indentation; only runs of blank lines are folded. */
-private fun normalizeMarkdown(text: String): String = leadingBlocks(text.replace(extraBlankLines, "\n\n").trim(), PAGE_LIMIT)
+private fun normalizeMarkdown(text: String): String = leadingBlocks(text.replace(invisible, "").replace(extraBlankLines, "\n\n").trim(), PAGE_LIMIT)
+
+private val invisible = Regex("[\\u200B\\u2060\\uFEFF\\u202A-\\u202E\\u2066-\\u2069]")
+private val zero = Regex("""[+-]?0+(?:\.0+)?(?:[a-z]+|%)?""")
+/** Android's ICU engine rejects a bare closing brace that the desktop JVM accepts, so every literal brace is escaped. */
+private val hiddenRule = Regex("""(?:^|(?<=\}))\s*([.#][a-zA-Z0-9_-]{1,90})\s*\{([^{}]{1,2048})\}""")
+
+private fun hiddenStyle(css: String): Boolean {
+    val styles = css.lowercase().split(';').associate { item ->
+        item.substringBefore(':').trim() to item.substringAfter(':', "").substringBefore("!important").trim()
+    }
+    if (styles["display"] == "none" || styles["visibility"] in setOf("hidden", "collapse") ||
+        styles["content-visibility"] == "hidden") return true
+    if (listOf("opacity", "font-size", "width", "max-width").any { styles[it]?.matches(zero) == true }) return true
+    fun color(raw: String?) = when (val value = raw?.replace(" ", "")) {
+        "white", "#fff", "rgb(255,255,255)" -> "#ffffff"
+        "black", "#000", "rgb(0,0,0)" -> "#000000"
+        else -> value
+    }
+    val ink = color(styles["color"]) ?: return false
+    return ink == "transparent" || (ink.startsWith("rgba(") && ink.endsWith(",0)")) ||
+        ink == color(styles["background-color"] ?: styles["background"])
+}
+
+private fun removeHidden(doc: Document) {
+    val hidden = doc.select("style").asSequence().take(16).flatMap { hiddenRule.findAll(it.data().take(24_000)) }
+        .filter { hiddenStyle(it.groupValues[2]) }.map { it.groupValues[1] }.distinct().take(100).toSet()
+    doc.select("[hidden], [aria-hidden=true], [inert]").remove()
+    doc.select("[style]").filter { hiddenStyle(it.attr("style").take(8192)) }.forEach { it.remove() }
+    if (hidden.isNotEmpty()) doc.select("[class], [id]").filter { e ->
+        "#${e.id()}" in hidden || e.classNames().any { ".$it" in hidden }
+    }.forEach { it.remove() }
+}
 
 /** A cached page holds at most this many bytes of text; read_webpage then returns as much as the model's window allows. */
 private const val PAGE_LIMIT = 60_000
@@ -168,10 +205,15 @@ private val dateSelectors = listOf("meta[property=article:published_time]", "met
 
 /** The page as Markdown; a page too deeply nested even for the depth limits falls back to its plain text. */
 internal fun extractPage(source: Document, url: HttpUrl): ReadPage = try { extractStructured(source, url) }
-    catch (_: StackOverflowError) { ReadPage(url.toString(), source.title(), normalizePageText(source.text())) }
+    catch (_: StackOverflowError) {
+        removeHidden(source)
+        source.select("script, style, template, noscript").remove()
+        ReadPage(url.toString(), source.title(), normalizePageText(source.text()))
+    }
 
 private fun extractStructured(source: Document, url: HttpUrl): ReadPage {
     val doc = source.clone()
+    removeHidden(doc)
     val metadata = doc.select("script[type=application/ld+json]").asSequence().filter { it.data().length <= 120_000 }
         .mapNotNull { runCatching { Json.parseToJsonElement(it.data()) }.getOrNull() }
         .flatMap { articleObjects(it, depth = 0) }.toList()

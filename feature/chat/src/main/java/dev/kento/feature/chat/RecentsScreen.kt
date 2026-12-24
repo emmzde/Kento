@@ -56,6 +56,16 @@ fun RecentsScreen(vm: ChatViewModel, searchFirst: Boolean, back: () -> Unit) {
     val canSwitch = ready && !sending
     var query by rememberSaveable { mutableStateOf("") }
     var menuFor by remember { mutableStateOf<String?>(null) }
+    var organize by remember { mutableStateOf<Conversation?>(null) }
+    organize?.let { OrganizeDialog(vm, it) { organize = null } }
+    var archived by rememberSaveable { mutableStateOf(false) }
+    var folder by rememberSaveable { mutableStateOf<String?>(null) }
+    var tag by rememberSaveable { mutableStateOf<String?>(null) }
+    val folders by vm.folders.collectAsStateWithLifecycle()
+    val tags by vm.tags.collectAsStateWithLifecycle()
+    val links by vm.chatTags.collectAsStateWithLifecycle()
+    val currentFolder = folders.firstOrNull { it.id == folder }
+    val currentTag = tags.firstOrNull { it.id == tag }
     var deleting by remember { mutableStateOf<Set<String>>(emptySet()) }
     // Selection mode: "Выбрать" in the bar or in a chat's menu, then taps toggle chats and the bottom pill deletes them.
     var selected by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
@@ -70,14 +80,20 @@ fun RecentsScreen(vm: ChatViewModel, searchFirst: Boolean, back: () -> Unit) {
     BackHandler { if (selecting) leaveSelection() else back() }
     LaunchedEffect(Unit) { if (searchFirst) runCatching { field.requestFocus() } }
     // Titles match at once; the text of every message is searched a moment after typing stops.
-    var inside by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var inside by remember(query) { mutableStateOf<Map<String, dev.kento.data.db.ChatHit>>(emptyMap()) }
     LaunchedEffect(query) {
         if (query.trim().length < 2) { inside = emptyMap(); return@LaunchedEffect }
         kotlinx.coroutines.delay(250)
         inside = vm.findInChats(query)
     }
-    val filtered = remember(history, query, inside) {
-        history.filter { it.title.contains(query.trim(), ignoreCase = true) || it.id in inside }
+    val filtered = remember(history, query, inside, currentFolder, currentTag, links, archived) {
+        val tagged = links.filter { it.tagId == currentTag?.id }.mapTo(hashSetOf()) { it.chatId }
+        history.filter {
+            (if (archived) it.archived else !it.archived || query.isNotBlank()) &&
+                (currentFolder == null || it.folderId == currentFolder.id) &&
+                (currentTag == null || it.id in tagged) &&
+                (it.title.contains(query.trim(), ignoreCase = true) || it.id in inside)
+        }
     }
     // Chats deleted elsewhere drop out of the selection.
     LaunchedEffect(history) {
@@ -99,6 +115,10 @@ fun RecentsScreen(vm: ChatViewModel, searchFirst: Boolean, back: () -> Unit) {
             if (history.isNotEmpty()) BarAction(tr("Выбрать"), { focus.clearFocus(); selecting = true }, canSwitch)
             else Spacer(Modifier.size(44.dp))
         }
+        if (!selecting && (archived || history.any { it.archived } || folders.isNotEmpty() || tags.isNotEmpty())) {
+            ChatFilters(archived, { archived = !archived }, folders, currentFolder, { folder = it },
+                tags, currentTag, { tag = it })
+        }
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
             if (filtered.isEmpty()) item {
                 Text(if (history.isEmpty()) tr("Пока нет переписок") else tr("Совпадений нет"),
@@ -112,7 +132,13 @@ fun RecentsScreen(vm: ChatViewModel, searchFirst: Boolean, back: () -> Unit) {
                         .combinedClickable(enabled = canSwitch, onLongClick = {
                             feedback.performHapticFeedback(HapticFeedbackType.LongPress)
                             if (selecting) toggle(chat.id) else menuFor = chat.id
-                        }) { if (selecting) toggle(chat.id) else { vm.select(chat.id); back() } }
+                        }) {
+                            if (selecting) toggle(chat.id) else {
+                                val match = inside[chat.id]?.takeUnless { chat.title.contains(query.trim(), ignoreCase = true) }
+                                if (match == null) vm.select(chat.id) else vm.openMatch(match)
+                                back()
+                            }
+                        }
                         .semantics { if (selecting) contentDescription = (if (checked) tr("Выбран: ") else tr("Не выбран: ")) + chat.title }
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -122,18 +148,24 @@ fun RecentsScreen(vm: ChatViewModel, searchFirst: Boolean, back: () -> Unit) {
                         }
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(chat.title, color = Paper, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            val labels = listOfNotNull(tr("Архив").takeIf { chat.archived },
+                                folders.find { it.id == chat.folderId }?.name) +
+                                links.filter { it.chatId == chat.id }.mapNotNull { l -> tags.find { it.id == l.tagId }?.name?.let { "#$it" } }
+                            if (labels.isNotEmpty()) Text(labels.joinToString(" · "), color = Muted, fontSize = 13.sp,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
                             val found = inside[chat.id]?.takeIf { query.isNotBlank() && !chat.title.contains(query.trim(), ignoreCase = true) }
-                            if (found != null) Text(found, color = Muted, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            if (found != null) Text(found.text, color = Muted, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             else Text(whenText(chat.updatedAt), color = Muted, fontSize = 13.sp)
                         }
                     }
                     DropdownMenu(menuFor == chat.id, { menuFor = null }, containerColor = SurfaceHigh) {
+                        OrganizeActions(vm, chat, { menuFor = null }, { organize = chat })
                         DropdownMenuItem(text = { Text(tr("Выбрать")) }, onClick = { menuFor = null; selecting = true; selected = listOf(chat.id) },
                             leadingIcon = { Symbol(Glyph.Check, color = Paper, size = 18.dp) })
                         DropdownMenuItem(text = { Text(if (chat.pinned) tr("Открепить") else tr("Закрепить")) },
                             onClick = { menuFor = null; vm.pin(chat.id, !chat.pinned) },
                             leadingIcon = { Symbol(Glyph.Pin, color = Paper, size = 18.dp) })
-                        DropdownMenuItem(text = { Text(tr("Экспортировать")) }, onClick = { menuFor = null; export(chat.id) },
+                        DropdownMenuItem(text = { Text(tr("Экспортировать")) }, onClick = { menuFor = null; export(listOf(chat.id)) },
                             leadingIcon = { Symbol(Glyph.Download, color = Paper, size = 18.dp) })
                         DropdownMenuItem(text = { Text(tr("Удалить чат")) }, onClick = { menuFor = null; deleting = setOf(chat.id) },
                             leadingIcon = { Symbol(Glyph.Trash, color = Paper, size = 18.dp) })
@@ -143,6 +175,7 @@ fun RecentsScreen(vm: ChatViewModel, searchFirst: Boolean, back: () -> Unit) {
         }
         if (selecting) {
             val count = selected.size
+            CardAction(tr("Экспортировать"), { export(selected) }, enabled = count > 0 && canSwitch)
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp).height(48.dp).clip(CircleShape)
                 .background(if (count > 0) Warning.copy(alpha = .16f) else SurfaceHigh)
                 .clickable(enabled = count > 0 && canSwitch, role = Role.Button) { deleting = selected.toSet() }

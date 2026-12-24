@@ -6,6 +6,9 @@ build/
 .cxx/
 .externalNativeBuild/
 
+# The Android QA source set is part of the build, even with a local qa/ reports exclusion.
+!/app/src/qa/
+
 # IDE
 .idea/
 *.iml

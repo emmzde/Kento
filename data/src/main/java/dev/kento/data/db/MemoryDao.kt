@@ -10,10 +10,12 @@ import kotlinx.coroutines.flow.Flow
 import java.util.UUID
 
 /** A past message found by memory_search, with the date and title of its chat. */
-data class RecalledMessage(val id: Long, val chatId: String, val role: String, val text: String, val createdAt: Long, val title: String)
+data class RecalledMessage(val id: Long, val chatId: String, val role: String, val text: String, val createdAt: Long, val title: String,
+    val assistantId: String = "", val memoryMode: String = "inherit")
 
 /** A chat summary found by memory_search, with the title of its chat. */
-data class RecalledSummary(val id: Long, val chatId: String, val text: String, val createdAt: Long, val title: String)
+data class RecalledSummary(val id: Long, val chatId: String, val text: String, val createdAt: Long, val title: String,
+    val assistantId: String = "", val memoryMode: String = "inherit")
 
 data class IdTime(val id: Long, val info: Long)
 
@@ -43,23 +45,29 @@ data class FtsMatch(val id: Long, val info: ByteArray)
 
 @Dao
 abstract class MemoryDao {
-    @Query("SELECT rowid AS id, matchinfo(message_search, 'pcnalx') AS info FROM message_search WHERE message_search MATCH :query")
+    @Query("""SELECT f.rowid AS id, matchinfo(message_search, 'pcnalx') AS info FROM message_search f
+        JOIN messages m ON m.id=f.rowid JOIN chats c ON c.id=m.chatId
+        WHERE message_search MATCH :query AND c.temporary=0 AND c.memoryMode!='off'""")
     abstract suspend fun messageMatches(query: String): List<FtsMatch>
     @Query("SELECT rowid AS id, matchinfo(memory_search, 'pcnalx') AS info FROM memory_search WHERE memory_search MATCH :query")
     abstract suspend fun entryMatches(query: String): List<FtsMatch>
-    @Query("SELECT rowid AS id, matchinfo(summary_search, 'pcnalx') AS info FROM summary_search WHERE summary_search MATCH :query")
+    @Query("""SELECT f.rowid AS id, matchinfo(summary_search, 'pcnalx') AS info FROM summary_search f
+        JOIN chat_summaries s ON s.rowid=f.rowid JOIN chats c ON c.id=s.chatId
+        WHERE summary_search MATCH :query AND c.temporary=0 AND c.memoryMode!='off'""")
     abstract suspend fun summaryMatches(query: String): List<FtsMatch>
     /**
      * The messages behind ranked matches of [messageMatches]: finished ones with text, except those a deleted fact
      * was taken from.
      */
-    @Query("""SELECT m.id, m.chatId, m.role, m.text, m.createdAt, c.title FROM messages m JOIN chats c ON c.id=m.chatId
-        WHERE m.id IN (:ids) AND m.state IN ('done','stopped') AND m.text!=''
+    @Query("""SELECT m.id, m.chatId, m.role, m.text, m.createdAt, c.title, c.assistantId, c.memoryMode
+        FROM messages m JOIN chats c ON c.id=m.chatId
+        WHERE m.id IN (:ids) AND m.state IN ('done','stopped') AND m.text!='' AND c.temporary=0 AND c.memoryMode!='off'
         AND NOT EXISTS (SELECT 1 FROM memory_sources s JOIN memory_entries e ON e.id=s.entryId WHERE s.messageId=m.id AND e.deleted)""")
     abstract suspend fun recalled(ids: List<Long>): List<RecalledMessage>
     /** Chat summaries behind ranked matches of [summaryMatches]. */
-    @Query("""SELECT s.rowid AS id, s.chatId, s.text, s.createdAt, c.title FROM chat_summaries s JOIN chats c ON c.id=s.chatId
-        WHERE s.rowid IN (:ids)""")
+    @Query("""SELECT s.rowid AS id, s.chatId, s.text, s.createdAt, c.title, c.assistantId, c.memoryMode
+        FROM chat_summaries s JOIN chats c ON c.id=s.chatId
+        WHERE s.rowid IN (:ids) AND c.temporary=0 AND c.memoryMode!='off'""")
     abstract suspend fun summaries(ids: List<Long>): List<RecalledSummary>
     /** Creation time of each message, for the recency part of the ranking. */
     @Query("SELECT id, createdAt AS info FROM messages WHERE id IN (:ids)")
@@ -126,11 +134,14 @@ abstract class MemoryDao {
     @Query("SELECT lastId FROM memory_cursor WHERE chatId=:chat")
     abstract suspend fun cursor(chat: String): Long?
     @Query("""SELECT * FROM messages WHERE chatId=:chat AND id>:after AND state IN ('done','stopped') AND text!=''
+        AND EXISTS (SELECT 1 FROM chats WHERE id=:chat AND temporary=0 AND memoryMode!='off')
         AND id < COALESCE((SELECT MIN(id) FROM messages WHERE chatId=:chat AND state='active'), 9223372036854775807)
         ORDER BY id LIMIT 16""")
     abstract suspend fun batch(chat: String, after: Long): List<Message>
-    @Query("""SELECT DISTINCT m.chatId FROM messages m LEFT JOIN memory_cursor c ON c.chatId=m.chatId
-        WHERE m.id>COALESCE(c.lastId,0) AND m.state IN ('done','stopped') AND m.text!='' ORDER BY m.chatId""")
+    @Query("""SELECT DISTINCT m.chatId FROM messages m JOIN chats h ON h.id=m.chatId
+        LEFT JOIN memory_cursor c ON c.chatId=m.chatId
+        WHERE h.temporary=0 AND h.memoryMode!='off' AND m.id>COALESCE(c.lastId,0)
+        AND m.state IN ('done','stopped') AND m.text!='' ORDER BY m.chatId""")
     abstract suspend fun pending(): List<String>
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     protected abstract suspend fun insert(entry: MemoryEntry): Long
@@ -141,7 +152,8 @@ abstract class MemoryDao {
     protected abstract suspend fun existing(key: String): Long
     @Query("SELECT * FROM memory_entries WHERE id=:id")
     abstract suspend fun entry(id: Long): MemoryEntry?
-    @Query("SELECT COUNT(*) FROM messages WHERE chatId=:chat AND id IN (:ids)")
+    @Query("""SELECT COUNT(*) FROM messages WHERE chatId=:chat AND id IN (:ids)
+        AND EXISTS (SELECT 1 FROM chats WHERE id=:chat AND temporary=0 AND memoryMode!='off')""")
     protected abstract suspend fun count(chat: String, ids: List<Long>): Int
     @Query("UPDATE memory_entries SET text=:text, edited=1, createdAt=:now WHERE id=:id AND kind='fact' AND deleted=0")
     abstract suspend fun amend(id: Long, text: String, now: Long = System.currentTimeMillis())

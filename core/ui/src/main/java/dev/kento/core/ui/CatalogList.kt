@@ -27,7 +27,7 @@ internal fun CatalogList(ids: List<String>, selected: String, details: Map<Strin
             OptionRow(tr("Использовать этот ID"), false, id) { pick(id) }
         }
         if (matches.isEmpty() && (id.isEmpty() || id.any(Char::isWhitespace))) item {
-            Text(if (id.isEmpty()) tr("Введи ID модели") else tr("Совпадений нет"),
+            Text(if (id.isEmpty()) tr("Введите ID модели") else tr("Совпадений нет"),
                 Modifier.padding(12.dp), color = Muted)
         }
     }

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application android:label="Kento QA" tools:replace="android:label">
+        <!-- Invisible to other apps. The instrumented test temporarily enables this QA-only service. -->
+        <service android:name="dev.kento.app.QaPcmEngine" android:enabled="false" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.TTS_SERVICE" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>

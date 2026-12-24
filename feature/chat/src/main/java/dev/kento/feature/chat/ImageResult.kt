@@ -13,7 +13,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.*
 import androidx.compose.animation.fadeIn
 import androidx.compose.foundation.*
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
@@ -46,8 +45,24 @@ import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.kento.core.ui.*
 import dev.kento.data.db.Attachment
+import dev.kento.data.settings.ImageEndpoint
+import dev.kento.data.net.ImageModel
+import dev.kento.data.net.imageQuote
 import dev.kento.data.media.*
 import kotlinx.coroutines.*
+
+internal fun ImageEndpoint.sameAccount(other: ImageEndpoint) =
+    provider == other.provider && connectionId == other.connectionId && baseUrl == other.baseUrl &&
+        apiKey == other.apiKey && proxy == other.proxy
+
+internal fun ImageEndpoint.refreshed(other: ImageEndpoint?): ImageEndpoint =
+    if (other != null && sameAccount(other) && other.catalog.isNotEmpty()) copy(catalog = other.catalog) else this
+
+/** A retry is still a paid request. Never substitute a different model, account or generation mode. */
+internal fun ImageEndpoint.retryModel(connection: String, modelId: String, references: Int): ImageModel? {
+    if (!configured || (connection.isNotBlank() && connection != connectionId.ifBlank { provider })) return null
+    return catalog.find { it.id == modelId && it.accepts(references) }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -72,12 +87,12 @@ internal fun ImageModelPicker(vm: ChatViewModel, dismiss: () -> Unit) {
     ModalBottomSheet(onDismissRequest = dismiss, containerColor = sheetColor) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(if (refs == 0) tr("Модель для генерации") else tr("Модель для редактирования"), Modifier.weight(1f), fontSize = 20.sp)
-            ToolButton(Glyph.Refresh, tr("Обновить каталог изображений"), vm::refreshImages, enabled = !loading)
+            ToolButton(Glyph.Refresh, tr("Обновить каталог изображений"), vm::refreshImages, enabled = endpoint.configured && !loading)
         }
         if (models.isNotEmpty()) SearchField(query, { query = it }, tr("Поиск модели"),
             Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 8.dp))
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if (issue != null || !loading && models.isEmpty()) Text(issue ?: if (!endpoint.configured) tr("Добавьте ключ OpenUncensored в настройках изображений")
+        if (issue != null || !loading && models.isEmpty()) Text(issue ?: if (!endpoint.configured) tr("Добавьте подключение в настройках изображений")
             else if (refs == 0) tr("В каталоге нет моделей для генерации")
             else tr("В каталоге нет модели для такого числа референсов"), Modifier.padding(20.dp), color = Muted)
         if (models.isNotEmpty() && shown.isEmpty()) Text(tr("Совпадений нет"), Modifier.padding(horizontal = 22.dp, vertical = 14.dp), color = Muted)
@@ -87,7 +102,7 @@ internal fun ImageModelPicker(vm: ChatViewModel, dismiss: () -> Unit) {
                     .padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(model.name, color = Paper)
-                        Text(listOfNotNull(model.id.takeIf { it != model.name }, model.priceText(refs))
+                        Text(listOfNotNull(model.id.takeIf { it != model.name }, endpoint.imageQuote(model, refs))
                             .joinToString(" · "), color = Muted, fontSize = 13.sp)
                         if (model.description.isNotBlank()) Text(model.description, color = Muted.copy(alpha = .75f),
                             fontSize = 12.5.sp, lineHeight = 17.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -164,7 +179,7 @@ internal fun GeneratedImage(local: LocalMedia, row: Attachment, reveal: Boolean 
     fun save() {
         if (saving) return
         saving = true
-        scope.launch {
+        scope.launch(Dispatchers.Main.immediate) {
             try { local.saveToGallery(context, row); notify(tr("Сохранено в Pictures/Kento")) }
             catch (e: CancellationException) { throw e }
             catch (_: Exception) { notify(tr("Не удалось сохранить изображение в галерею")) }
@@ -174,33 +189,32 @@ internal fun GeneratedImage(local: LocalMedia, row: Attachment, reveal: Boolean 
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         if (it) save() else notify(tr("Для сохранения в галерею нужен доступ к хранилищу"))
     }
+    val revealing by remember(develop) { derivedStateOf { develop.value < 1f } }
     Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Panel)) {
         val picture = bitmap
         if (picture == null) {
             if (reveal) Painting(Modifier.fillMaxWidth().aspectRatio(1f)) else Spacer(Modifier.fillMaxWidth().height(160.dp))
         } else {
-            val p = develop.value
-            if (p < 1f) Painting(Modifier.matchParentSize())
+            if (revealing) Painting(Modifier.matchParentSize())
+            val revealEffect = if (!revealing) Modifier else Modifier
+                .graphicsLayer {
+                    compositingStrategy = CompositingStrategy.Offscreen
+                    scaleX = 1.04f - .04f * develop.value
+                    scaleY = scaleX
+                }
+                .drawWithContent {
+                    drawContent()
+                    val band = size.height * .35f
+                    val edge = develop.value * (size.height + band)
+                    drawRect(Brush.verticalGradient(listOf(Color.Black, Color.Transparent), startY = edge - band, endY = edge),
+                        blendMode = BlendMode.DstIn)
+                }
+                .softBackdrop(26.dp) { 1f - develop.value }
             Image(picture.asImageBitmap(), tr("Открыть изображение Kento"),
-                Modifier.fillMaxWidth().aspectRatio(picture.width.toFloat() / picture.height).clickable { full = true }
-                    .graphicsLayer {
-                        compositingStrategy = CompositingStrategy.Offscreen
-                        val zoom = 1.04f - .04f * p
-                        scaleX = zoom
-                        scaleY = zoom
-                    }
-                    .drawWithContent {
-                        drawContent()
-                        if (p < 1f) {
-                            val band = size.height * .35f
-                            val edge = p * (size.height + band)
-                            drawRect(Brush.verticalGradient(listOf(Color.Black, Color.Transparent), startY = edge - band, endY = edge),
-                                blendMode = BlendMode.DstIn)
-                        }
-                    }
-                    .blur(((1f - p) * 26f).dp))
+                Modifier.fillMaxWidth().aspectRatio(picture.width.toFloat() / picture.height)
+                    .clickable { full = true }.then(revealEffect))
         }
-        AnimatedVisibility(picture != null && develop.value >= 1f, Modifier.align(Alignment.BottomEnd), enter = fadeIn(tween(300))) {
+        AnimatedVisibility(picture != null && !revealing, Modifier.align(Alignment.BottomEnd), enter = fadeIn(tween(300))) {
         Box(Modifier.padding(8.dp)) {
             Round(Glyph.Download, tr("Сохранить в галерею"), {
                 if (Build.VERSION.SDK_INT <= 28 && context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED)

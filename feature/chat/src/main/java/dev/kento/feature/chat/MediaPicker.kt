@@ -17,7 +17,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.EaseOutCubic
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -42,7 +44,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.core.content.FileProvider
+import androidx.core.graphics.createBitmap
 import dev.kento.core.ui.*
 import dev.kento.data.db.Attachment
 import dev.kento.data.media.*
@@ -60,7 +65,7 @@ private tailrec fun Context.activity(): Activity? = when (this) {
 internal suspend fun captureWindow(activity: Activity, target: File) {
     val view = activity.window.decorView
     if (view.width < 1 || view.height < 1) throw ProviderIssue(tr("Экран ещё не готов к снимку"))
-    val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+    val bitmap = createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
     try {
         val status = kotlin.coroutines.suspendCoroutine { cont ->
             PixelCopy.request(activity.window, bitmap, { cont.resume(it) }, Handler(Looper.getMainLooper()))
@@ -72,7 +77,12 @@ internal suspend fun captureWindow(activity: Activity, target: File) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun MediaPicker(vm: ChatViewModel, enabled: Boolean) {
+internal fun MediaPicker(vm: ChatViewModel, enabled: Boolean, choose: () -> Unit, dictate: () -> Unit) {
+    val focus = LocalFocusManager.current
+    val imageMode by vm.imageMode.collectAsStateWithLifecycle()
+    val search by vm.search.collectAsStateWithLifecycle()
+    var researchSheet by remember { mutableStateOf(false) }
+    if (researchSheet) ResearchSheet(vm) { researchSheet = false }
     val context = LocalContext.current
     var menu by remember { mutableStateOf(false) }
     var chat by rememberSaveable { mutableStateOf("") }
@@ -93,9 +103,9 @@ internal fun MediaPicker(vm: ChatViewModel, enabled: Boolean) {
     val hasCamera = remember { Intent(MediaStore.ACTION_IMAGE_CAPTURE).resolveActivity(context.packageManager) != null }
     val scope = rememberCoroutineScope()
     Box {
-        Round(Glyph.Clip, tr("Прикрепить"), { menu = true }, enabled = enabled)
+        ComposerButton(Glyph.Plus, tr("Прикрепить"), { focus.clearFocus(); menu = true }, enabled = enabled)
         if (menu) {
-            val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            val sheet = rememberModalBottomSheetState()
             var closing by remember { mutableStateOf(false) }
             fun select(action: () -> Unit) {
                 if (closing) return
@@ -109,52 +119,71 @@ internal fun MediaPicker(vm: ChatViewModel, enabled: Boolean) {
                 }
             }
             ModalBottomSheet(onDismissRequest = { menu = false }, sheetState = sheet, containerColor = Panel,
-                scrimColor = Color.Black.copy(alpha = .55f), shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp),
-                dragHandle = { Box(Modifier.padding(top = 10.dp, bottom = 16.dp).size(40.dp, 4.dp).clip(CircleShape).background(Line)) }) {
-                // Tiles scroll sideways like a shelf; a partly visible last tile hints that there is more.
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    var order = 0
-                    Appear(order++) { MediaTile(Glyph.Photo, tr("Фото")) { select { gallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) } } }
-                    if (hasCamera) Appear(order++) { MediaTile(Glyph.Camera, tr("Открыть камеру")) { select {
-                        val target = vm.media.cameraTarget()
-                        capture = target.name
-                        camera.launch(FileProvider.getUriForFile(context, context.packageName + ".capture", target))
-                    } } }
-                    Appear(order++) { MediaTile(Glyph.Clip, tr("Файлы")) { select { files.launch(arrayOf("image/*","application/pdf","audio/*")) } } }
-                    Appear(order) { MediaTile(Glyph.Screen, tr("Снимок экрана")) { select {
-                        vm.changeMedia {
-                            val target = File(vm.media.cameraTarget().path.removeSuffix(".jpg") + ".png")
-                            try {
-                                captureWindow(context.activity() ?: throw ProviderIssue(tr("Окно Kento недоступно")), target)
-                                vm.media.acceptCapture(chat, target.name)
-                            } finally { target.delete() }
-                        }
-                    } } }
-                }
-                Spacer(Modifier.height(14.dp))
-                Appear(4) {
-                    SheetAction(Glyph.Art, tr("Создать изображение"), tr("Генерируйте и редактируйте изображения по описанию или по своему фото")) {
-                        select { vm.setImageMode(true) }
+                scrimColor = Color.Black.copy(alpha = .38f), shape = RoundedCornerShape(topStart = 48.dp, topEnd = 48.dp),
+                dragHandle = { Box(Modifier.padding(top = 6.dp, bottom = 6.dp).size(52.dp, 4.dp).clip(CircleShape).background(Muted)) }) {
+                val clock = remember { Animatable(0f) }
+                LaunchedEffect(clock) { clock.animateTo(360f, tween(360, easing = LinearEasing)) }
+                val elapsed = clock.asState()
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    // Tiles scroll sideways like a shelf; a partly visible last tile hints that there is more.
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        var order = 0
+                        Appear(elapsed, order++) { MediaTile(Glyph.PhotoAdd, tr("Фото")) { select { gallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) } } }
+                        if (hasCamera) Appear(elapsed, order++) { MediaTile(Glyph.Camera, tr("Открыть камеру")) { select {
+                            val target = vm.media.cameraTarget()
+                            capture = target.name
+                            camera.launch(FileProvider.getUriForFile(context, context.packageName + ".capture", target))
+                        } } }
+                        // Code files are frequently labelled application/octet-stream. Validate actual content on import.
+                        Appear(elapsed, order++) { MediaTile(Glyph.Clip, tr("Файлы")) { select { files.launch(arrayOf("*/*")) } } }
+                        Appear(elapsed, order) { MediaTile(Glyph.Screen, tr("Снимок экрана")) { select {
+                            vm.changeMedia {
+                                val target = File(vm.media.cameraTarget().path.removeSuffix(".jpg") + ".png")
+                                try {
+                                    captureWindow(context.activity() ?: throw ProviderIssue(tr("Окно Kento недоступно")), target)
+                                    vm.media.acceptCapture(chat, target.name)
+                                } finally { target.delete() }
+                            }
+                        } } }
                     }
+                    Spacer(Modifier.height(14.dp))
+                    Appear(elapsed, 4) {
+                        SheetAction(Glyph.Art,
+                            if (imageMode) tr("Выйти из генерации изображений") else tr("Создать изображение"),
+                            if (imageMode) tr("Вернуться к текстовому чату") else tr("Генерируйте и редактируйте изображения по описанию или по своему фото")) {
+                            select { vm.setImageMode(!imageMode) }
+                        }
+                    }
+                    if (!imageMode) Appear(elapsed, 5) {
+                        SheetAction(Glyph.Globe, tr("Веб-поиск"), tr("Искать в интернете при каждом запросе"), checked = search) {
+                            select { vm.toggleSearch() }
+                        }
+                    }
+                    if (!imageMode) Appear(elapsed, 6) {
+                        SheetAction(Glyph.Search, tr("Углублённое исследование"),
+                            tr("План, проверка цитат и сопоставление источников")) { select { researchSheet = true } }
+                    }
+                    Appear(elapsed, 7) {
+                        SheetAction(Glyph.Wave, tr("Диктовка"), tr("Преобразовать речь в текст")) { select(dictate) }
+                    }
+                    Appear(elapsed, 8) {
+                        SheetAction(Glyph.Spark, if (imageMode) tr("Модель изображений") else tr("Модель и рассуждения"),
+                            if (imageMode) tr("Выбрать модель") else tr("Выбрать модель и уровень рассуждений")) { select(choose) }
+                    }
+                    Spacer(Modifier.height(18.dp))
                 }
-                Spacer(Modifier.height(14.dp))
             }
         }
     }
 }
 
-/** Fades, lifts and slightly grows its content in after a short per-item delay, so the sheet unfolds as a cascade. */
+/** One clock drives the entire cascade. Only the per-item layer transforms change. */
 @Composable
-private fun Appear(index: Int, content: @Composable () -> Unit) {
-    val progress = remember { Animatable(0f) }
-    LaunchedEffect(Unit) {
-        delay(70L + index * 45L)
-        progress.animateTo(1f, spring(dampingRatio = .82f, stiffness = 360f))
-    }
+private fun Appear(elapsed: State<Float>, index: Int, content: @Composable () -> Unit) {
     Box(Modifier.graphicsLayer {
-        val p = progress.value
-        alpha = p.coerceIn(0f, 1f)
+        val p = EaseOutCubic.transform(((elapsed.value - index * 20f) / 220f).coerceIn(0f, 1f))
+        alpha = p
         translationY = (1f - p) * 22.dp.toPx()
         val scale = .9f + .1f * p
         scaleX = scale
@@ -164,23 +193,25 @@ private fun Appear(index: Int, content: @Composable () -> Unit) {
 
 @Composable
 private fun MediaTile(icon: Glyph, label: String, click: () -> Unit) {
-    Column(Modifier.size(width = 108.dp, height = 104.dp).clip(RoundedCornerShape(30.dp)).background(SurfaceHigh)
+    Column(Modifier.width(104.dp).heightIn(min = 104.dp).clip(RoundedCornerShape(38.dp)).background(Color(0xFF111111))
         .clickable(role = Role.Button, onClick = click).padding(horizontal = 6.dp, vertical = 12.dp),
-        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically)) {
-        Symbol(icon, size = 25.dp)
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically)) {
+        Symbol(icon, size = 24.dp, color = Color(0xFFE2E2E2))
         Text(label, color = Paper, fontSize = 15.sp, lineHeight = 18.sp, textAlign = TextAlign.Center, maxLines = 2)
     }
 }
 
 @Composable
-private fun SheetAction(icon: Glyph, title: String, subtitle: String, click: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = click).padding(horizontal = 26.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+private fun SheetAction(icon: Glyph, title: String, subtitle: String, checked: Boolean? = null, click: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = click).heightIn(min = 86.dp).padding(horizontal = 26.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(17.dp)) {
         Box(Modifier.padding(top = 2.dp)) { Symbol(icon, color = Paper, size = 25.dp) }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(title, color = Paper, fontSize = 17.sp, lineHeight = 22.sp)
             Text(subtitle, color = Muted, fontSize = 14.5.sp, lineHeight = 20.sp)
         }
+        if (checked != null) Switch(checked, null, colors = SwitchDefaults.colors(checkedThumbColor = Paper,
+            checkedTrackColor = ActionBlue, uncheckedTrackColor = Raised, uncheckedThumbColor = Muted))
     }
 }
 

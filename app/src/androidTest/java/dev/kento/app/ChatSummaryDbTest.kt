@@ -70,8 +70,10 @@ class ChatSummaryDbTest {
             val questions = chats.contextSince(chat, 0).filter { it.role == "user" }.map { it.id }.sorted()
             chats.saveSummary(ChatSummary(chat, replies[0], "Сводка о q1"))
             // Retrying the newest reply leaves the summary of older messages as it is.
-            assertTrue(chats.retry(chat, replies[2], "m"))
-            chats.checkpoint(replies[2], "a-q3 again", "", "done")
+            val retry = checkNotNull(chats.retryBranch(chat, replies[2], "m"))
+            chats.checkpoint(retry, "a-q3 again", "", "done")
+            assertEquals("a-q3", chats.message(chat, replies[2])?.text)
+            assertEquals("a-q3 again", chats.context(chat).first().text)
             assertNotNull(chats.summary(chat))
             // Edits after the summarized part keep it.
             assertNotNull(chats.edit(chat, questions[2], "q3 edited", "m"))

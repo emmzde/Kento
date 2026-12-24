@@ -2,7 +2,12 @@ package dev.kento.data.web
 
 import dev.kento.core.text.tr
 
+import dev.kento.data.db.RequestBilling
+import dev.kento.data.db.WEB_CONNECTION
+import dev.kento.data.db.WEB_SEARCH_KIND
 import dev.kento.data.net.ProviderIssue
+import dev.kento.data.net.Usage
+import dev.kento.data.net.meter
 import dev.kento.data.net.str
 import dev.kento.data.net.strings
 import dev.kento.data.net.validBase
@@ -64,6 +69,9 @@ data class SearchResult(val engine: String, val hits: List<SearchHit>)
 interface SearchAccess {
     suspend fun search(settings: WebSettings, query: String): List<SearchHit>
     suspend fun read(hit: SearchHit, question: String): ReadPage
+    /** Live figures may never fall back to an engine's stale copy from a previous search. */
+    suspend fun liveRead(hit: SearchHit, quick: Boolean): ReadPage? =
+        if (quick) peek(hit) else read(hit, "")
 
     /** A quick look at a result while the search is still answering: no script rendering, a few seconds at most. */
     suspend fun peek(hit: SearchHit): ReadPage? = try { read(hit, "") } catch (_: IOException) { null }
@@ -172,9 +180,11 @@ class WebAccess internal constructor(private val searchClient: OkHttpClient, pag
     private val duckHttp: suspend (String, String?) -> String = { q, period -> liteHtml(searchClient, q, period) },
     /** The WebView tab with its verification window, used only when [duckHttp] met DuckDuckGo's bot check. */
     private val duckBrowser: suspend (String, String?) -> List<SearchHit>) : SearchAccess {
+    /** [pageClient] and [wikipedia] keep device journeys on their own server; the app reads public addresses only. */
     constructor(browser: DuckDuckGoSearch, cache: WebCache = WebCache(), renderer: PageRenderer? = null,
-        duckHttp: suspend (String, String?) -> String = ::duckDuckGoLite) :
-        this(webHttp, publicPages, cache, renderer, wikipedia = true, duckHttp = duckHttp, duckBrowser = browser::search)
+        duckHttp: suspend (String, String?) -> String = ::duckDuckGoLite, pageClient: OkHttpClient = publicPages,
+        wikipedia: Boolean = true) :
+        this(webHttp, pageClient, cache, renderer, wikipedia, duckHttp = duckHttp, duckBrowser = browser::search)
 
     private val pages = PageReader(pageClient, cache, renderer)
     // Peeks skip the WebView and keep their own short-lived cache, so a page that needs scripts is still read in
@@ -215,6 +225,11 @@ class WebAccess internal constructor(private val searchClient: OkHttpClient, pag
     override suspend fun peek(hit: SearchHit): ReadPage? = withTimeoutOrNull(4_500) {
         try { quickPages.read(hit) } catch (_: IOException) { null }
     } ?: ready(hit.url)
+
+    override suspend fun liveRead(hit: SearchHit, quick: Boolean): ReadPage? =
+        if (quick) withTimeoutOrNull(4_500) {
+            try { quickPages.read(hit, fresh = true) } catch (_: IOException) { null }
+        } else pages.read(hit, fresh = true)
 
     /**
      * The first engine of the settings alone, as the settings probe (the SearXNG check) and fixtures see it: its own
@@ -373,10 +388,19 @@ class WebAccess internal constructor(private val searchClient: OkHttpClient, pag
                 }
                 else -> throw ProviderIssue(tr("Выберите поисковик в настройках"))
             }
+            // Inside the cache miss: a cached result does not spend a credit. The search plan and
+            // any remaining free credits are account-specific, so never pretend that the cost is zero.
+            val paid = engine in setOf(BRAVE, SERPER, EXA, TAVILY)
+            if (paid) RequestBilling.checkMedia(null)
             count(engine)
             val response = webFetch(searchClient, request.header("Accept", "application/json").build(),
                 if (engine == TAVILY) 6_291_456 else 1_048_576)
             if (response.redirect) throw ProviderIssue(tr("Сервер перенаправляет запрос. Укажите конечный адрес поиска"))
+            if (paid) {
+                val usage = Usage(requests = 1, unpriced = 1)
+                RequestBilling.media(WEB_CONNECTION, engine, WEB_SEARCH_KIND, usage)
+                meter()?.add(usage)
+            }
             val obj = webObject(response.text())
             val rows = when (engine) {
                 BRAVE -> (obj?.get("web") as? JsonObject)?.get("results")

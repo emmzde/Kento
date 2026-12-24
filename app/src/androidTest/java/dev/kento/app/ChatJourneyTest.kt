@@ -3,6 +3,7 @@ package dev.kento.app
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.core.app.ApplicationProvider
+import dev.kento.data.settings.ProfileBook
 import dev.kento.data.settings.SettingsStore
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -14,6 +15,7 @@ class ChatJourneyTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
     private val app get() = ApplicationProvider.getApplicationContext<TestApp>()
     private val server = MockWebServer()
+    private var restoreBook: ProfileBook? = null
     private val sent = "Проверка потока"
     private val prompt = "Ответь кратко"
     private fun text(value: String) = ui.onNodeWithText(value)
@@ -26,10 +28,18 @@ class ChatJourneyTest {
     @Before fun setup() {
         server.useHttps(app.serverTls.sslSocketFactory(), false)
         server.start()
+        // A cold start can refresh a stale catalogue. Keep that request out of the
+        // response queue for the explicit connection check and the chat stream.
+        val vm = ui.runOnIdle {
+            androidx.lifecycle.ViewModelProvider(ui.activity)[dev.kento.feature.chat.ChatViewModel::class.java]
+        }
+        ui.waitUntil(15000) { vm.ready.value && vm.settings.value != null }
+        ui.waitForIdle()
         app.apiBase = server.url("/v1").toString()
     }
     @After fun finish() {
         dev.kento.data.tools.ToolLoop.refuse("test-chat", refused = false)
+        restoreBook?.let { book -> runBlocking { app.settings.updateBook { book } } }
         server.shutdown()
     }
 
@@ -41,7 +51,7 @@ class ChatJourneyTest {
             .setBody("data: {\"choices\":[{\"delta\":{\"content\":\"$answer\"}}]}\n\ndata: [DONE]\n\n"))
         runBlocking {
             app.settings.update { it.copy(apiKey = "", memoryModel = "",
-                model = model, systemPrompt = "") }
+                model = model, systemPrompt = "", promptClock = false) }
         }
         action("Сообщение").performClick()
         awaitText(model)
@@ -66,6 +76,17 @@ class ChatJourneyTest {
             val rows = runBlocking { app.db.recent(chat, 10).first() }
             Assert.assertEquals(listOf("assistant", "user"), rows.map { it.role })
             Assert.assertEquals("Replacement reply", rows.first().text)
+            val all = runBlocking { app.db.allMessages(chat) }
+            Assert.assertEquals(1, all.count { it.role == "user" })
+            Assert.assertEquals(listOf("Initial reply", "Replacement reply"), all.drop(1).map { it.text })
+            Assert.assertTrue(all.drop(1).all { it.parentId == all.first().id })
+            action("Предыдущая ветка").performClick()
+            awaitText("Initial reply")
+            text("Replacement reply").assertDoesNotExist()
+            text("Unsent draft").assertExists()
+            action("Следующая ветка").performClick()
+            awaitText("Replacement reply")
+            Assert.assertEquals(2, server.requestCount)
         } finally {
             runBlocking {
                 app.db.delete(chat)
@@ -126,7 +147,40 @@ class ChatJourneyTest {
         }
     }
 
+    @Test fun pullFromLatestMessageOpensNewChatAndProtectsDraft() {
+        val chat = java.util.UUID.randomUUID().toString()
+        val vm = ui.runOnIdle {
+            androidx.lifecycle.ViewModelProvider(ui.activity)[dev.kento.feature.chat.ChatViewModel::class.java]
+        }
+        ui.waitUntil(10000) { vm.ready.value }
+        try {
+            runBlocking {
+                val reply = app.db.start(chat, "Вопрос", "test")
+                app.db.checkpoint(reply, "Последний ответ", "", "done")
+            }
+            ui.runOnIdle { vm.select(chat) }
+            awaitText("Последний ответ")
+            ui.runOnIdle { vm.input.value = "Черновик" }
+            ui.onRoot().performTouchInput { swipeUp(startY = height * .68f, endY = height * .26f) }
+            ui.waitForIdle()
+            Assert.assertEquals(chat, vm.activeId.value)
+            Assert.assertEquals("Черновик", vm.input.value)
+            ui.runOnIdle { vm.input.value = "" }
+            ui.waitForIdle()
+            ui.onRoot().performTouchInput { swipeUp(startY = height * .68f, endY = height * .26f) }
+            awaitText("Чем занимаетесь?")
+            Assert.assertNotEquals(chat, vm.activeId.value)
+        } finally {
+            runBlocking { app.db.delete(chat) }
+        }
+    }
+
     @Test fun settingsStreamHistoryAndCancellation() {
+        // Start with no model selected even if a previous journey already picked the fixture model.
+        runBlocking {
+            restoreBook = app.settings.profiles.first()
+            app.settings.updateBook { ProfileBook() }
+        }
         val url = server.url("/v1").toString()
         action("История чатов").performClick()
         action("Настройки").performClick()
@@ -154,17 +208,25 @@ class ChatJourneyTest {
         action("Назад").performClick()
         awaitText("Память")
         text("Память").performClick()
-        text("Фоновая модель").performClick()
-        awaitText("Модель для памяти")
-        text("Другие модели").performClick()
-        text("Название или ID модели").performTextInput("test-memory")
-        text("Использовать этот ID").performClick()
+        text("Фоновая модель").performScrollTo().performClick()
+        // The background role now has its own account + model chooser, independent of the chat picker.
+        awaitText("Модель или её ID")
+        text("Модель или её ID").performTextReplacement("test-memory")
+        text("Сохранить").performClick()
+        ui.waitUntil(10_000) {
+            runBlocking { app.settings.profiles.first().roles["background"]?.modelId == "test-memory" }
+        }
         action("Назад").performClick()
         awaitText("Инструкции")
         text("Инструкции").performClick()
         // The persona block keeps the old systemPrompt field, so stored profiles carry over.
         text("Характер").performTextReplacement(prompt)
-        text("Сохранить").performClick()
+        text("Сохранить").assertDoesNotExist()
+        action("Назад").performClick()
+        awaitText("Модели")
+        action("Назад").performClick()
+        awaitText("Главная")
+        text("Главная").performClick()
         ui.waitUntil(10000) { ui.onAllNodesWithContentDescription("Сообщение").fetchSemanticsNodes().size == 1 }
         action("Сообщение").performClick()
         ui.waitUntil(10000) { ui.onAllNodesWithContentDescription("Модель и рассуждения").fetchSemanticsNodes().isNotEmpty() }
@@ -215,8 +277,9 @@ class ChatJourneyTest {
         }
         ui.activityRule.scenario.recreate()
         awaitText("Готово")
-        action("Новый чат").performClick()
-        ui.waitUntil(10000) { ui.onAllNodesWithText("Доб", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        action("Ещё").performClick()
+        text("Новый чат").performClick()
+        awaitText("Чем занимаетесь?")
         action("История чатов").performClick()
         action("Поиск по чатам").performClick()
         action("Найти чат").performTextInput("неизвестное")
@@ -246,7 +309,7 @@ class ChatJourneyTest {
         action("Ещё").performClick()
         text("Удалить чат").performClick()
         text("Удалить").performClick()
-        ui.waitUntil(10000) { ui.onAllNodesWithText("Доб", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        awaitText("Чем занимаетесь?")
         ui.waitUntil(10000) { runBlocking { app.db.history().first().none { it.title == sent } } }
     }
 }

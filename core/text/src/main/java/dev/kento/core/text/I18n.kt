@@ -27,9 +27,14 @@ object I18n {
     fun choice(context: Context): String =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY, AUTO) ?: AUTO
 
-    /** Saves the choice; the caller restarts the app so it takes effect everywhere. */
-    fun choose(context: Context, language: String) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY, language).commit()
+    /** Call off the main thread. The caller exits the process immediately after a successful write. */
+    fun choose(context: Context, language: String): Boolean {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val previous = prefs.getString(KEY, null)
+        if (prefs.edit().putString(KEY, language).commit()) return true
+        // Even a failed commit changes the in-memory value. Keep the previous choice for a retry.
+        prefs.edit().putString(KEY, previous).apply()
+        return false
     }
 
     /** Tests pin the language so their Russian expectations do not depend on the emulator locale. */

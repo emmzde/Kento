@@ -9,13 +9,14 @@ import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -29,35 +30,43 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.edit
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.kento.data.settings.modelDetails
 import dev.kento.core.ui.*
+import dev.kento.data.db.Attachment
 import dev.kento.data.db.Message
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
-import java.time.LocalTime
-import kotlin.math.roundToInt
 
 /** Where the chat screen can send the user. Each target is a full screen of its own. */
-class ChatRoutes(val settings: () -> Unit, val dossier: () -> Unit, val recents: (search: Boolean) -> Unit)
+class ChatRoutes(
+    val settings: () -> Unit,
+    val dossier: () -> Unit,
+    val recents: (search: Boolean) -> Unit,
+    val connection: () -> Unit = settings,
+    val spending: () -> Unit = settings
+)
 
 @Composable
 fun ChatScreen(vm: ChatViewModel, routes: ChatRoutes) {
     val profile by vm.settings.collectAsStateWithLifecycle()
+    val chatRow by vm.conversation.collectAsStateWithLifecycle()
+    val profiles by vm.book.collectAsStateWithLifecycle()
     val imageMode by vm.imageMode.collectAsStateWithLifecycle()
     val images by vm.images.collectAsStateWithLifecycle()
-    LaunchedEffect(imageMode, images.apiKey) {
+    LaunchedEffect(imageMode, images.apiKey, images.connectionId, images.baseUrl) {
         if (imageMode) vm.refreshImages()
     }
     val page by vm.page.collectAsStateWithLifecycle()
@@ -67,19 +76,44 @@ fun ChatScreen(vm: ChatViewModel, routes: ChatRoutes) {
     val history by vm.history.collectAsStateWithLifecycle()
     val problem by vm.problem.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
-    val drawer = remember(scope) { PushDrawer(scope) }
+    var restoreHistory by rememberSaveable { mutableStateOf(false) }
+    val drawer = remember(scope) { HistoryMotion(scope, initiallyOpen = restoreHistory) }
+    fun leaveHistory(navigate: () -> Unit) {
+        drawer.close()
+        navigate()
+    }
+    var focused by remember { mutableStateOf(false) }
+    val search by vm.search.collectAsStateWithLifecycle()
+    // Never arm the pull until the first draft state arrives. Typing within a non-empty draft
+    // must not recompose the entire message list.
+    val draftEmpty by remember(vm) { vm.input.map { it.isEmpty() }.distinctUntilChanged() }
+        .collectAsStateWithLifecycle(initialValue = false)
+    // Cancelling an edit after deleting its text keeps the draft empty. Observe the edit
+    // itself as well, or the gesture can remain disabled until the next unrelated update.
+    val editing by vm.editing.collectAsStateWithLifecycle()
+    val media by vm.attachments.collectAsStateWithLifecycle()
+    val importing by vm.importing.collectAsStateWithLifecycle()
+    val voice = vm.voice
+    val recording = voice.listening || voice.finishing
+    val startVoice = rememberStartDictation(voice)
     var picker by rememberSaveable { mutableStateOf(false) }
+    var allModels by rememberSaveable { mutableStateOf(false) }
+    var memoryOptions by rememberSaveable { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<String?>(null) }
     var spending by remember { mutableStateOf(false) }
+    var fileLibrary by rememberSaveable { mutableStateOf(false) }
+    var finding by rememberSaveable(id) { mutableStateOf(false) }
     val export = rememberChatExport(vm)
     val askNotifications = rememberNotificationAsk()
     val feedback = LocalHapticFeedback.current
     val focus = LocalFocusManager.current
     val composer = remember { FocusRequester() }
+    VoiceOverlay(vm, composer)
     val loaded = page.id == id
     val rows = if (loaded) page.rows else emptyList()
-    val idle = ready && !sending
+    val temporary = chatRow?.takeIf { it.id == id }?.temporary == true
+    val idle = ready && !sending && !recording && !importing
     val title = history.firstOrNull { it.id == id }?.title.takeIf { rows.isNotEmpty() }.orEmpty()
     val startNew = {
         vm.newChat()
@@ -87,54 +121,78 @@ fun ChatScreen(vm: ChatViewModel, routes: ChatRoutes) {
         scope.launch { runCatching { composer.requestFocus() } }
         Unit
     }
+    val submit: () -> Unit = {
+        focus.clearFocus()
+        if (!imageMode && profile?.model.isNullOrBlank()) routes.connection()
+        else {
+            feedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            askNotifications()
+            vm.send()
+        }
+    }
+    LaunchedEffect(voice.sendResult) {
+        val words = voice.sendResult ?: return@LaunchedEffect
+        voice.sendResult = null
+        if (idle && words == vm.input.value) submit()
+    }
+    // Returning from Settings restores the menu and its backdrop in the same frame.
+    LaunchedEffect(Unit) { restoreHistory = false }
+    BackHandler(recording, onBack = voice::cancel)
     BackHandler(drawer.opening, onBack = drawer::close)
 
     val bubble by vm.bubble.collectAsStateWithLifecycle()
     CompositionLocalProvider(LocalBubble provides BubbleTone.of(bubble)) {
     BoxWithConstraints(Modifier.fillMaxSize().background(Night)
-        .draggable(rememberDraggableState(drawer::drag), Orientation.Horizontal,
+        .draggable(rememberDraggableState(drawer::drag), Orientation.Horizontal, enabled = !recording,
             onDragStarted = { focus.clearFocus() }, onDragStopped = { drawer.settle(it) })) {
         val density = LocalDensity.current
-        val panel = (maxWidth - 58.dp).coerceAtMost(420.dp)
-        drawer.width = with(density) { panel.toPx() }
-        if (drawer.visible) Box(Modifier.width(panel).fillMaxHeight()
-            .offset { IntOffset((drawer.offset - drawer.width).roundToInt(), 0) }) {
-            HistoryDrawer(history, id, idle,
-                select = { vm.select(it); drawer.close() },
-                newChat = startNew,
-                settings = routes.settings, dossier = routes.dossier,
-                showAll = { routes.recents(false) }, search = { routes.recents(true) }, pin = vm::pin,
-                delete = { id -> deleting = id })
-        }
-        Screen(Modifier.fillMaxSize().offset { IntOffset(drawer.offset.roundToInt(), 0) }) {
+        drawer.width = with(density) { maxWidth.toPx().coerceAtLeast(1f) }
+        Screen(Modifier.fillMaxSize().softBackdrop(14.dp) {
+            // Release the blur before the menu fades away, including when a swipe reverses.
+            val strength = ((drawer.progress - .2f) / .8f).coerceAtLeast(0f)
+            strength * strength
+        }.graphicsLayer {
+            scaleX = 1f - drawer.progress * .05f
+            scaleY = scaleX
+        }.then(if (drawer.visible) Modifier.clearAndSetSemantics { } else Modifier)) {
             Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
-                Box(Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 14.dp)) {
-                    Box(Modifier.align(Alignment.CenterStart)) {
-                        CircleButton(Glyph.Menu, tr("История чатов"), { focus.clearFocus(); drawer.open() })
-                    }
-                    AnimatedContent(title, Modifier.align(Alignment.Center).padding(horizontal = 108.dp),
-                        transitionSpec = { fadeIn(tween(240, 60)) togetherWith fadeOut(tween(120)) }, label = "title") {
-                        Text(it, color = Paper, fontSize = 16.sp, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    androidx.compose.animation.AnimatedVisibility(rows.isNotEmpty(), Modifier.align(Alignment.CenterEnd),
-                        enter = fadeIn(tween(220)) + scaleIn(tween(260, easing = EaseOutCubic), initialScale = .9f), exit = fadeOut(tween(120))) {
-                        // One pill holds both actions, like a segmented control.
-                        Row(Modifier.height(44.dp).surface(CircleShape, SurfaceHigh).padding(horizontal = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            PillIcon(Glyph.New, tr("Новый чат"), startNew, idle, 20.dp)
+                Box(Modifier.fillMaxWidth().height(68.dp).padding(horizontal = 14.dp), contentAlignment = Alignment.CenterStart) {
+                    CircleButton(Glyph.Menu, tr("История чатов"), { focus.clearFocus(); drawer.open() }, !recording, size = 24.dp)
+                    if (temporary) Text(tr("Временный чат"), Modifier.align(Alignment.CenterStart).padding(start = 52.dp)
+                        .widthIn(max = 124.dp), color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Row(Modifier.align(Alignment.CenterEnd).height(44.dp).surface(CircleShape, SurfaceHigh, outline = true)
+                        .animateContentSize(tween(240, easing = EaseOutCubic)), verticalAlignment = Alignment.CenterVertically) {
+                        PillIcon(Glyph.Wave, tr("Диктовка"), startVoice, idle, 23.dp, longClick = voice::openVoice)
+                        if ((search || rows.isEmpty() && focused) && !imageMode) {
+                            PillIcon(Glyph.Globe, if (search) tr("Выключить веб-поиск") else tr("Включить веб-поиск"),
+                                vm::toggleSearch, idle, 22.dp, if (search) Accent else Paper)
+                        }
+                        if (rows.isNotEmpty() || focused || temporary || menu) {
                             Box {
-                                PillIcon(Glyph.More, tr("Ещё"), { menu = true }, idle, 20.dp)
-                                DropdownMenu(menu, { menu = false }, containerColor = menuColor, shape = RoundedCornerShape(18.dp)) {
+                                PillIcon(Glyph.More, tr("Ещё"), { menu = true }, idle, 24.dp)
+                                DropdownMenu(menu, { menu = false }, containerColor = menuColor, shape = RoundedCornerShape(22.dp)) {
+                                    DropdownMenuItem(text = { Text(tr("Новый чат")) },
+                                        onClick = { menu = false; startNew() }, leadingIcon = { Symbol(Glyph.New) })
+                                    DropdownMenuItem(text = { Text(tr("Новый временный чат")) },
+                                        onClick = { menu = false; vm.newTemporary() }, leadingIcon = { Symbol(Glyph.Clock) })
+                                    if (!temporary) DropdownMenuItem(text = { Text(tr("Память в этом чате")) },
+                                        onClick = { menu = false; memoryOptions = true }, leadingIcon = { Symbol(Glyph.Brain) })
+                                    HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = Line)
+                                    if (title.isNotBlank()) Text(title, Modifier.padding(horizontal = 16.dp, vertical = 10.dp).widthIn(max = 240.dp),
+                                        color = Muted, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    DropdownMenuItem(text = { Text(tr("Голосовой режим")) },
+                                        onClick = { menu = false; voice.openVoice() }, leadingIcon = { Symbol(Glyph.Wave) })
                                     val pinned = history.any { it.id == id && it.pinned }
                                     if (history.any { it.id == id }) DropdownMenuItem(text = { Text(if (pinned) tr("Открепить") else tr("Закрепить")) },
                                         onClick = { menu = false; vm.pin(id, !pinned) },
                                         leadingIcon = { Symbol(Glyph.Pin, color = Paper, size = 18.dp) })
-                                    DropdownMenuItem(text = { Text(tr("Посмотреть расход")) }, onClick = { menu = false; spending = true },
+                                    if (rows.isNotEmpty()) DropdownMenuItem(text = { Text(tr("Посмотреть расход")) }, onClick = { menu = false; spending = true },
                                         leadingIcon = { Symbol(Glyph.Gauge, color = Paper, size = 18.dp) })
-                                    DropdownMenuItem(text = { Text(tr("Экспортировать")) }, onClick = { menu = false; export(id) },
+                                    if (rows.isNotEmpty()) DropdownMenuItem(text = { Text(tr("Найти в чате")) },
+                                        onClick = { menu = false; finding = true }, leadingIcon = { Symbol(Glyph.Search) })
+                                    if (!temporary && rows.isNotEmpty()) DropdownMenuItem(text = { Text(tr("Экспортировать")) }, onClick = { menu = false; export(listOf(id)) },
                                         leadingIcon = { Symbol(Glyph.Download, color = Paper, size = 18.dp) })
-                                    DropdownMenuItem(text = { Text(tr("Удалить чат"), color = Warning) }, onClick = { menu = false; deleting = id },
+                                    if (rows.isNotEmpty() || temporary) DropdownMenuItem(text = { Text(tr("Удалить чат"), color = Warning) }, onClick = { menu = false; deleting = id },
                                         leadingIcon = { Symbol(Glyph.Trash, color = Warning, size = 18.dp) })
                                 }
                             }
@@ -142,7 +200,6 @@ fun ChatScreen(vm: ChatViewModel, routes: ChatRoutes) {
                     }
                 }
                 val mode = when { !ready || !loaded -> Stage.Loading; rows.isEmpty() -> Stage.Empty; else -> Stage.Talk }
-                val held = remember { Held() }
                 AnimatedContent(id to mode, Modifier.weight(1f).fillMaxWidth(), contentKey = { it }, label = "chat",
                     transitionSpec = {
                         if (initialState.first == targetState.first && targetState.second == Stage.Talk)
@@ -153,37 +210,65 @@ fun ChatScreen(vm: ChatViewModel, routes: ChatRoutes) {
                     when (stage) {
                         Stage.Empty -> Greeting()
                         Stage.Talk -> {
+                            // Only hold the outgoing page while this particular chat animates out.
+                            val held = remember(chat) { Held() }
                             if (chat == id && loaded) { held.rows = rows; held.more = page.hasMore }
-                            Messages(vm, held.rows, held.more, vm::older, vm.live, vm.progress, if (idle && chat == id) vm::regenerate else null)
+                            val shownRows = held.rows
+                            val hasMore = held.more
+                            val canPull = idle && chat == id && !focused && draftEmpty && !imageMode &&
+                                editing == 0L && media.none { it.chatId == chat && it.messageId == null }
+                            PullForNewChat(canPull, startNew) {
+                                ChatRenderScope(chat) {
+                                    Messages(vm, shownRows, media, hasMore, if (idle && chat == id) vm::regenerate else null)
+                                }
+                            }
                         }
                         Stage.Loading -> Box(Modifier.fillMaxSize())
                     }
                 }
                 SpeechModelCard(vm.voice.needsModel) { vm.voice.needsModel = false }
+                ChatNotices(vm, rows, routes)
+                ToolApprovalCard(id)
+                ResearchBadge(vm)
                 val notice = problem ?: vm.voice.issue
                 var shownNotice by remember { mutableStateOf("") }
                 if (notice != null) shownNotice = notice
                 AnimatedVisibility(notice != null, enter = fadeIn(tween(220)) + expandVertically(), exit = fadeOut(tween(160)) + shrinkVertically()) {
-                    Notice(shownNotice, Modifier.fillMaxWidth()
-                        .clickable { vm.problem.value = null; vm.voice.issue = null }
-                        .padding(start = 24.dp, end = 24.dp, top = 4.dp, bottom = 10.dp))
-                }
-                Composer(vm, profile, sending, ready, composer, { focus.clearFocus(); if (!imageMode) vm.refreshModels(); picker = true }) {
-                    if (!imageMode && profile?.model.isNullOrBlank()) routes.settings()
-                    else {
-                        feedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        askNotifications()
-                        vm.send()
+                    Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 16.dp)
+                        .background(Color(0xFF1F1F1F), RoundedCornerShape(5.dp)).padding(start = 16.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text(shownNotice, Modifier.weight(1f), color = Paper, fontSize = 14.sp, lineHeight = 19.sp)
+                        ToolButton(Glyph.Close, tr("Закрыть"), { vm.problem.value = null; voice.issue = null })
                     }
                 }
+                PromptSuggestions(vm)
+                Composer(vm, profile, sending, ready, composer, startVoice, { focused = it },
+                    choose = { focus.clearFocus(); if (!imageMode) vm.refreshModels(); picker = true }, send = submit)
             }
-            if (drawer.visible) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .38f * drawer.progress))
-                .clickable(remember { MutableInteractionSource() }, indication = null, onClick = drawer::close))
+        }
+        if (drawer.visible) {
+            Box(Modifier.fillMaxSize().graphicsLayer {
+                alpha = drawer.progress
+                translationX = (drawer.progress - 1f) * 58.dp.toPx()
+            }.clickable(remember { MutableInteractionSource() }, indication = null, onClick = drawer::close)) {
+                HistoryDrawer(history.filterNot { it.archived }, id, idle, vm, home = drawer::close,
+                    select = { vm.select(it); drawer.close() }, newChat = startNew,
+                    settings = { restoreHistory = true; routes.settings() },
+                    dossier = { leaveHistory(routes.dossier) },
+                    openFiles = { leaveHistory { fileLibrary = true } },
+                    showAll = { leaveHistory { routes.recents(false) } },
+                    search = { leaveHistory { routes.recents(true) } }, pin = vm::pin,
+                    delete = { id -> deleting = id })
+            }
         }
     }
     }
     deleting?.let { chat -> DeleteChatDialog({ vm.delete(chat); deleting = null }, { deleting = null }) }
     if (spending) SpendingSheet(vm, id) { spending = false }
+    if (memoryOptions) MemoryOptions(chatRow?.memoryMode ?: "inherit", vm::memoryMode) { memoryOptions = false }
+    if (allModels) ChatModelList(vm, null) { allModels = false }
+    if (fileLibrary) FileLibrary(vm) { fileLibrary = false }
+    if (finding) ChatSearch(vm, id) { finding = false }
     val broken by vm.settingsBroken.collectAsStateWithLifecycle()
     var later by rememberSaveable { mutableStateOf(false) }
     if (broken && !later) AlertDialog(onDismissRequest = { later = true }, containerColor = Panel, shape = RoundedCornerShape(28.dp),
@@ -194,10 +279,15 @@ fun ChatScreen(vm: ChatViewModel, routes: ChatRoutes) {
         dismissButton = { TextButton({ later = true }) { Text(tr("Позже")) } })
     if (picker) profile?.let { s ->
         if (imageMode) ImageModelPicker(vm) { picker = false }
-        else ModelPicker(s.model, s.modelIds(), s.effort().orEmpty(), s.reasoning(), { picker = false },
-            names = s.catalog.associate { it.id to it.name }, details = s.modelDetails(),
-            pickModel = { next -> vm.choose(next); picker = false },
-            pickEffort = { vm.chooseEffort(it); picker = false })
+        else {
+            val options = remember(s) { s.chatOptions() }
+            ModelPicker(s.model, options.map { it.id }, s.effort().orEmpty(), s.reasoning(), { picker = false },
+                names = options.associate { it.id to it.name }, details = s.copy(catalog = options).modelDetails(),
+                pickModel = { next -> vm.choose(next); picker = false },
+                pickEffort = { vm.chooseEffort(it); picker = false },
+                onAllModels = { picker = false; allModels = true },
+                extra = if (profiles?.assistants.isNullOrEmpty()) null else { { AssistantPicker(vm) { picker = false } } })
+        }
     }
 }
 
@@ -206,60 +296,41 @@ private enum class Stage { Loading, Empty, Talk }
 /** Keeps the last rows of a chat so its exit animation does not flash empty after the page moved on. */
 private class Held { var rows: List<Message> = emptyList(); var more = false }
 
-/**
- * A drawer that pushes the chat aside instead of covering it. The offset is the panel's visible width in pixels;
- * drags move it directly and release settles it with the fling velocity.
- */
-private class PushDrawer(private val scope: CoroutineScope) {
-    var offset by mutableFloatStateOf(0f)
-        private set
+/** A horizontal drag reveals the history over the chat. Release velocity settles the transition. */
+private class HistoryMotion(private val scope: CoroutineScope, initiallyOpen: Boolean) {
     var width = 1f
-        set(value) {
-            if (value != field && value > 0f) { if (opening) offset = value; field = value }
-        }
-    var opening by mutableStateOf(false)
+    var progress by mutableFloatStateOf(if (initiallyOpen) 1f else 0f)
+        private set
+    var opening by mutableStateOf(initiallyOpen)
         private set
     private var motion: Job? = null
-    val progress get() = (offset / width).coerceIn(0f, 1f)
-    val visible get() = offset > .5f || opening
+    val visible by derivedStateOf { opening || progress > .01f }
 
     fun drag(delta: Float) {
         motion?.cancel()
-        offset = (offset + delta).coerceIn(0f, width)
-        opening = offset > 0f
+        progress = (progress + delta / width).coerceIn(0f, 1f)
+        opening = progress > 0f
     }
-    fun settle(velocity: Float) = when {
-        velocity > 900f -> open(velocity)
-        velocity < -900f -> close(velocity)
-        offset > width / 2 -> open(velocity)
-        else -> close(velocity)
-    }
-    fun open(velocity: Float = 0f) = move(width, velocity)
-    fun close() = close(0f)
-    private fun close(velocity: Float) = move(0f, velocity)
-    private fun move(target: Float, velocity: Float) {
-        motion?.cancel()
-        opening = target > 0f
-        motion = scope.launch {
-            animate(offset, target, velocity, spring(dampingRatio = 1f, stiffness = 420f)) { value, _ -> offset = value }
-        }
-    }
-}
 
-@Composable
-private fun Greeting() {
-    val hour = remember { LocalTime.now().hour }
-    val greeting = when (hour) {
-        in 5..11 -> tr("Доброе утро")
-        in 12..17 -> tr("Добрый день")
-        in 18..22 -> tr("Добрый вечер")
-        else -> tr("Доброй ночи")
-    }
-    Column(Modifier.fillMaxSize().padding(bottom = 56.dp), verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally) {
-        Dots(animated = false, dot = 9.dp)
-        Spacer(Modifier.height(18.dp))
-        Text(greeting, color = Paper, fontSize = 28.sp, fontWeight = FontWeight.Medium, letterSpacing = (-.4).sp)
+    fun settle(velocity: Float) = move(when {
+        velocity > 900f -> true
+        velocity < -900f -> false
+        else -> progress > .5f
+    }, velocity / width)
+
+    fun open() = move(true)
+    fun close() = move(false)
+
+    private fun move(open: Boolean, velocity: Float = 0f) {
+        motion?.cancel()
+        opening = open
+        val target = if (open) 1f else 0f
+        if (progress == target) return
+        motion = scope.launch {
+            animate(progress, target, velocity, spring(dampingRatio = 1f, stiffness = 420f, visibilityThreshold = .01f)) { value, _ ->
+                progress = value.coerceIn(0f, 1f)
+            }
+        }
     }
 }
 
@@ -273,68 +344,78 @@ internal fun DeleteChatDialog(confirm: () -> Unit, dismiss: () -> Unit, count: I
         dismissButton = { TextButton(dismiss) { Text(tr("Отмена")) } })
 }
 
-/** Asks for a destination and writes the chat there; one export at a time. */
 @Composable
-internal fun rememberChatExport(vm: ChatViewModel): (String) -> Unit {
-    var exporting by rememberSaveable { mutableStateOf<String?>(null) }
-    val resolver = LocalContext.current.contentResolver
-    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
-        val chatId = exporting
-        exporting = null
-        if (uri != null && chatId != null) vm.exportChat(chatId) { checkNotNull(resolver.openOutputStream(uri, "wt")) }
-    }
-    return remember(save) {
-        { chatId -> if (exporting == null) { exporting = chatId; save.launch("Kento-chat.txt") } }
-    }
-}
-
-@Composable
-private fun Messages(vm: ChatViewModel, rows: List<Message>, more: Boolean, older: () -> Unit, live: StateFlow<DraftReply?>,
-    progress: StateFlow<String>, regenerate: ((Long) -> Unit)?) {
-    val media by vm.attachments.collectAsStateWithLifecycle()
+private fun Messages(vm: ChatViewModel, rows: List<Message>, media: List<Attachment>, more: Boolean, regenerate: ((Long) -> Unit)?) {
+    val live = vm.live
+    val branches by vm.choices.collectAsStateWithLifecycle()
+    val filesByMessage = remember(media) { media.groupBy(Attachment::messageId) }
+    var compare by remember { mutableStateOf<Message?>(null) }
+    compare?.let { ChatModelList(vm, it) { compare = null } }
+    val progress = vm.progress
     // The bottom is index zero. A growing reply stays anchored until the reader scrolls away.
     val scroll = rememberLazyListState()
+    val target by vm.searchTarget.collectAsStateWithLifecycle()
+    LaunchedEffect(target, rows) {
+        val wanted = target ?: return@LaunchedEffect
+        // Wait for the page limit to grow before jumping to an older result.
+        val index = rows.indexOfFirst { it.id == wanted }
+        if (index >= 0) {
+            scroll.scrollToItem(index)
+            vm.searchTarget.compareAndSet(wanted, null)
+        }
+    }
     var displayedNewest by rememberSaveable { mutableLongStateOf(0L) }
     val newest = rows.firstOrNull()?.id ?: 0L
     LaunchedEffect(newest) {
-        if (displayedNewest > 0 && newest > displayedNewest) {
+        if (displayedNewest > 0 && newest != displayedNewest && target == null) {
             if (scroll.firstVisibleItemIndex > 4) scroll.scrollToItem(0) else scroll.animateScrollToItem(0)
         }
         displayedNewest = newest
     }
-    LazyColumn(Modifier.fillMaxSize(), state = scroll, reverseLayout = true,
-        contentPadding = PaddingValues(start = 18.dp, end = 16.dp, top = 8.dp, bottom = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp)) {
-        items(rows, key = { it.id }, contentType = { it.role }) { message ->
+    LazyColumn(Modifier.fillMaxSize().scrollEdges({ scroll.canScrollForward }, { scroll.canScrollBackward }),
+        state = scroll, reverseLayout = true,
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(22.dp, Alignment.Top)) {
+        itemsIndexed(rows, key = { _, item -> item.id }, contentType = { _, item -> item.role }) { index, message ->
             val retry = regenerate?.takeIf { message.id == newest && message.role == "assistant" && message.state != "active" }
+            // Rows are newest first. Never turn an image-generation prompt into a paid text request
+            // just because the user tried to edit a picture. Image editing belongs to its own picker.
+            val question = message.role == "user" && regenerate != null &&
+                rows.getOrNull(index - 1)?.let { it.imageGeneration && it.parentId == message.id } != true
             Box(Modifier.animateItem(fadeInSpec = tween(320), placementSpec = null, fadeOutSpec = tween(120))) {
                 Column {
-                    val files = media.filter { it.messageId == message.id }
+                    val files = filesByMessage[message.id].orEmpty()
                     if (message.imageGeneration) {
                         // Only a picture that finished while on screen develops; history shows pictures at once.
                         val painted = remember(message.id) { mutableStateOf(false) }
                         if (message.state == "active") painted.value = true
                         if (message.state == "active") ImageWaiting()
+                        else if (message.state == "done" && files.isEmpty()) Text(tr("Изображение удалено"), color = Muted)
                         else if (message.state == "done") files.forEach { GeneratedImage(vm.media, it, reveal = painted.value) }
                         else MessageRow(message, live, progress, retry?.let { { it(message.id) } }, trail = vm.trail, skip = vm::skipSearch)
                     } else {
-                        SentAttachments(vm.media, files, message.role == "user")
-                        if (message.role != "user" || message.text.isNotEmpty())
-                            MessageRow(message, live, progress, retry?.let { { it(message.id) } },
-                                edit = if (message.role == "user" && regenerate != null) { { vm.startEdit(message) } } else null,
-                                trail = vm.trail, skip = vm::skipSearch)
+                        if (files.isNotEmpty()) SentAttachments(vm.media, files, message.role == "user")
+                        MessageRow(message, live, progress, retry?.let { { it(message.id) } },
+                            edit = if (question) { { vm.startEdit(message) } } else null,
+                            compare = if (question) { { compare = message } } else null,
+                            again = if (message.role == "assistant" && regenerate != null) { { regenerate(message.id) } } else null,
+                            vm = vm, trail = vm.trail, skip = vm::skipSearch)
                     }
+                    val alternatives = branches.alternatives(message.id)
+                    if (alternatives.isNotEmpty()) BranchControls(vm, message, alternatives, regenerate != null)
                 }
             }
         }
-        if (more) item { TextButton(onClick = older, modifier = Modifier.fillMaxWidth()) { Text(tr("Ранние сообщения"), color = Muted) } }
+        if (more) item { TextButton(onClick = vm::older, modifier = Modifier.fillMaxWidth()) { Text(tr("Ранние сообщения"), color = Muted) } }
     }
 }
 
 @Composable
-private fun PillIcon(icon: Glyph, label: String, action: () -> Unit, enabled: Boolean, size: androidx.compose.ui.unit.Dp) {
-    Box(Modifier.size(40.dp).clip(CircleShape).clickable(enabled = enabled, onClick = action), contentAlignment = Alignment.Center) {
-        Symbol(icon, label, if (enabled) Paper else Muted.copy(alpha = .45f), size)
+private fun PillIcon(icon: Glyph, label: String, action: () -> Unit, enabled: Boolean, size: androidx.compose.ui.unit.Dp, tint: Color = Paper,
+    longClick: (() -> Unit)? = null) {
+    Box(Modifier.size(44.dp).clip(CircleShape).combinedClickable(enabled = enabled, onClick = action,
+        onLongClickLabel = if (longClick != null) tr("Голосовой режим") else null, onLongClick = longClick), contentAlignment = Alignment.Center) {
+        Symbol(icon, label, if (enabled) tint else Muted.copy(alpha = .45f), size)
     }
 }
 
@@ -351,7 +432,7 @@ private fun rememberNotificationAsk(): () -> Unit {
             val prefs = context.getSharedPreferences("kento.ui", android.content.Context.MODE_PRIVATE)
             if (android.os.Build.VERSION.SDK_INT >= 33 && !prefs.getBoolean("askedNotifications", false) &&
                 context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                prefs.edit().putBoolean("askedNotifications", true).apply()
+                prefs.edit { putBoolean("askedNotifications", true) }
                 runCatching { launcher.launch(android.Manifest.permission.POST_NOTIFICATIONS) }
             }
         }

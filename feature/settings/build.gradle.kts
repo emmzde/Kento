@@ -18,6 +18,7 @@ android {
 kotlin { jvmToolchain(17) }
 
 dependencies {
+    implementation(libs.browser)
     implementation(project(":core:text"))
     implementation(project(":core:ui"))
     implementation(project(":data"))

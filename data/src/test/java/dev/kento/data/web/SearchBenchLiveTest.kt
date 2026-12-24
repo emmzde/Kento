@@ -49,22 +49,26 @@ import java.time.ZonedDateTime
 private val RESEARCH_STEPS_DEFAULT = dev.kento.data.tools.RESEARCH_STEPS
 
 class SearchBenchLiveTest {
-    private val dotEnv: Map<String, String> = listOf(File(".env"), File("../.env")).firstOrNull(File::exists)?.readLines().orEmpty()
-        .filter { '=' in it && !it.trimStart().startsWith("#") }
-        .associate { it.substringBefore('=').trim() to it.substringAfter('=').trim().split(Regex("\\s+")).first() }
+    // JUnit constructs this class even when the live benchmark is skipped. No configuration files,
+    // provider clients or output directories may be touched until the opt-in check in bench().
+    private val dotEnv: Map<String, String> by lazy {
+        listOf(File(".env"), File("../.env")).firstOrNull(File::exists)?.readLines().orEmpty()
+            .filter { '=' in it && !it.trimStart().startsWith("#") }
+            .associate { it.substringBefore('=').trim() to it.substringAfter('=').trim().split(Regex("\\s+")).first() }
+    }
     private fun env(name: String) = System.getenv(name)?.takeIf(String::isNotBlank) ?: dotEnv[name].orEmpty()
     private fun list(name: String, default: String) = (System.getenv(name)?.takeIf(String::isNotBlank) ?: default)
         .split(',').map(String::trim).filter(String::isNotEmpty)
 
-    private val out = File(System.getenv("KENTO_BENCH_OUT") ?: "build/bench").apply { mkdirs() }
-    private val api = Provider()
+    private val out by lazy { File(System.getenv("KENTO_BENCH_OUT") ?: "build/bench").apply { mkdirs() } }
+    private val api by lazy { Provider() }
 
     /**
      * The whole run spends at most this many dollars at Refuseless (catalogue prices), $0.30 unless KENTO_BENCH_BUDGET
      * says otherwise. No new answer starts once 80% is spent: the answers already running (each $0.002-0.005, at most a
      * dozen at once) finish inside the rest.
      */
-    private val budget = System.getenv("KENTO_BENCH_BUDGET")?.toDoubleOrNull() ?: 0.30
+    private val budget by lazy { System.getenv("KENTO_BENCH_BUDGET")?.toDoubleOrNull() ?: 0.30 }
     private val spent = java.util.concurrent.atomic.AtomicLong()
     private fun spend(dollars: Double) { spent.addAndGet((dollars * 1_000_000).toLong()) }
     private fun over() = spent.get() / 1_000_000.0 >= budget * 0.8

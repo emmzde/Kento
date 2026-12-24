@@ -72,6 +72,27 @@ class MemoryAnalysisTest {
             val api = Provider(base = { server.url("/v1").toString() })
             val failure = runCatching { askSaveFacts(api, s, JsonArray(emptyList()), JsonArray(emptyList())) }.exceptionOrNull()
             assertTrue(failure.toString(), failure is ProviderIssue)
+            assertEquals(422, (failure as ProviderIssue).status)
+            assertEquals(1, server.requestCount)
+        }
+    }
+
+    @Test fun missingForcedChoiceCapabilityDoesNotChargeOrMoveNotesToAnotherAccount() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val api = Provider(base = { server.url("/v1").toString() })
+            val unsupported = Settings(id = "notes", model = "fixture",
+                catalog = listOf(ModelOption("fixture", forcedToolChoice = false)),
+                fallbacks = listOf(Settings(id = "other", apiKey = "mock", model = "other")))
+            val recorded = Settings(id = "old", provider = "refuseless", model = "gemma-4-26b-storyteller")
+            for (profile in listOf(unsupported, recorded)) {
+                server.enqueue(MockResponse().setResponseCode(400))
+                val failure = runCatching { askSaveFacts(api, profile, notesInput(notes, ZoneOffset.UTC), JsonArray(emptyList())) }.exceptionOrNull()
+                assertTrue(failure is ProviderIssue)
+                assertEquals(422, (failure as ProviderIssue).status)
+                assertEquals("memory_tool_unsupported", failure.code)
+            }
+            assertEquals(0, server.requestCount)
         }
     }
 

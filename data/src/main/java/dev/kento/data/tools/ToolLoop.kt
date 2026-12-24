@@ -8,11 +8,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -31,6 +33,10 @@ class ToolOutput(val text: String, val images: List<String> = emptyList())
 interface ChatTool {
     val name: String
     val schema: JsonObject
+    /** True for tools which may change something outside the local reply. */
+    val writes: Boolean get() = false
+    /** Non-null marks the result as untrusted and identifies its origin in the approval card. */
+    val source: String? get() = null
     /** Upper bound for one call; a slower call answers with an error and the model carries on. */
     val timeoutMs: Long get() = 30_000
     /** Safe to run at the same time as other calls of the same turn (network lookups); others run one by one. */
@@ -71,10 +77,10 @@ class ToolLoop(private val api: Provider, private val maxRounds: Int = 12,
     companion object {
         /** Endpoints that rejected a request with `tools` in this process; they get plain requests from then on. */
         private val rejected = ConcurrentHashMap.newKeySet<List<String>>()
-        private fun key(s: Settings) = listOf(s.model)
+        private fun key(s: Settings) = listOf(s.id, s.baseUrl, s.model)
 
         /** Every Refuseless model runs tools (checked live, 2026-11-23); a rejection is still remembered. */
-        fun supports(s: Settings): Boolean = key(s) !in rejected
+        fun supports(s: Settings): Boolean = s.supportsTools() && key(s) !in rejected && listOf(s.model) !in rejected
 
         /** Marks [model] as refusing tool declarations, as a 400 to them would, or clears that; journeys use it for the plain path. */
         fun refuse(model: String, refused: Boolean = true) { if (refused) rejected += listOf(model) else rejected -= listOf(model) }
@@ -87,8 +93,13 @@ class ToolLoop(private val api: Provider, private val maxRounds: Int = 12,
     fun stream(s: Settings, initial: List<Turn>, tools: List<ChatTool>, status: (String) -> Unit = {},
         force: String? = null, fallback: (() -> Flow<Delta>)? = null,
         /** The user pressed "skip": calls still running return what they have and the next round must answer. */
-        skip: kotlinx.coroutines.flow.StateFlow<Boolean>? = null): Flow<Delta> = flow {
+        skip: kotlinx.coroutines.flow.StateFlow<Boolean>? = null,
+        session: ToolSession = ToolSession()): Flow<Delta> = flow {
         val turns = initial.toMutableList()
+        // A fallback can accept the request before any bytes have arrived. Keep all subsequent
+        // tool rounds on that same route; opaque native fields never cross account boundaries.
+        val probe = currentCoroutineContext()[PromptProbe] ?: PromptProbe()
+        var route = s
         val declarations = JsonArray(tools.map { it.schema })
         val byName = tools.associateBy { it.name }
         var spoke = false
@@ -102,6 +113,7 @@ class ToolLoop(private val api: Provider, private val maxRounds: Int = 12,
             val calls = mutableListOf<ToolCall>()
             val text = StringBuilder()
             val thought = StringBuilder()
+            var replay = ""
             var separated = !spoke
             var received = false
             suspend fun FlowCollector<Delta>.show(piece: String) {
@@ -115,13 +127,24 @@ class ToolLoop(private val api: Provider, private val maxRounds: Int = 12,
                 val request = if (final && round > 0) turns + Turn("user", ANSWER_NOW) else turns
                 val choice = if (final) TOOL_CHOICE_NONE else force.takeIf { round == 0 }
                 val before = meter()?.value?.input ?: 0
-                api.stream(s, request, declarations, toolChoice = choice, chat = true).onCompletion {
+                api.stream(route, request, declarations, toolChoice = choice, chat = true).flowOn(probe).onCompletion {
                     val input = (meter()?.value?.input ?: 0) - before
                     if (round == 0) conversation = input else research += (input - conversation).coerceAtLeast(0)
                 }.collect { delta ->
                     received = true
+                    val actual = probe.actual
+                    if (actual != null && (actual.id != route.id || actual.model != route.model ||
+                            actual.provider != route.provider || actual.baseUrl != route.baseUrl)) {
+                        for (index in turns.indices) {
+                            val old = turns[index]
+                            turns[index] = old.copy(reasoning = "", replay = "", calls = old.calls.map { it.copy(native = null) })
+                        }
+                        route = actual
+                    }
+                    if (delta.replay.isNotBlank()) replay = delta.replay
                     when {
                         delta.tool != null -> calls += delta.tool
+                        delta.replay.isNotEmpty() && delta.text.isEmpty() -> Unit // defer until we know if the round is final
                         delta.thinking -> { thought.append(delta.text); emit(delta) }
                         delta.text.isEmpty() -> emit(delta)
                         else -> {
@@ -131,9 +154,8 @@ class ToolLoop(private val api: Provider, private val maxRounds: Int = 12,
                     }
                 }
             } catch (e: ProviderIssue) {
-                // Open question: any 400/422 here switches tools off for the model
-                // until restart, although every Refuseless model takes tools and the 400 usually means something else.
-                if (round == 0 && !received && e.status in setOf(400, 422)) {
+                // A bad temperature, quota or context error does not invalidate a model's tool support.
+                if (round == 0 && !received && e.status in setOf(400, 422) && e.code == "unsupported_tools") {
                     rejected += key(s)
                     emitAll(fallback?.invoke() ?: api.stream(s, initial, chat = true))
                     return@flow
@@ -142,16 +164,19 @@ class ToolLoop(private val api: Provider, private val maxRounds: Int = 12,
             }
             // A round without calls is the answer. A call in the last round is ignored: tool_choice "none" forbids it,
             // and the reply has to end here.
-            if (calls.isEmpty() || final) return@flow
+            if (calls.isEmpty() || final) {
+                if (replay.isNotEmpty()) emit(Delta("", replay = replay))
+                return@flow
+            }
             if (calls.any { it.name == dev.kento.data.memory.ToolNames.SEARCH || it.name == dev.kento.data.memory.ToolNames.READ }) researched++
-            turns += Turn("assistant", text.toString(), calls = calls, reasoning = thought.toString())
+            turns += Turn("assistant", text.toString(), calls = calls, reasoning = thought.toString(), replay = replay)
             // Several searches or page reads of one turn run together, as a research assistant would open tabs;
             // the results still go back in call order.
-            val together = calls.size > 1 && calls.take(8).all { byName[it.name]?.parallel == true }
+            val together = calls.size > 1 && calls.take(8).all { byName[it.name]?.let { t -> t.parallel && !t.writes } == true }
             val skipped = ToolOutput(toolError("Skipped by the user"))
             val outputs = if (together) coroutineScope {
                 val jobs = calls.mapIndexed { index, call -> async {
-                    if (index >= 8) ToolOutput(toolError("Too many calls in one turn")) else execute(byName[call.name], call, status)
+                    if (index >= 8) ToolOutput(toolError("Too many calls in one turn")) else execute(byName[call.name], call, status, session)
                 } }
                 val watcher = skip?.let { flag -> launch { flag.first { it }; jobs.forEach { it.cancel() } } }
                 jobs.map { job -> try { job.await() } catch (e: CancellationException) { if (skip?.value == true) skipped else throw e } }
@@ -161,7 +186,7 @@ class ToolLoop(private val api: Provider, private val maxRounds: Int = 12,
                     skip?.value == true -> skipped
                     index >= 8 -> ToolOutput(toolError("Too many calls in one turn"))
                     else -> coroutineScope {
-                        val job = async { execute(byName[call.name], call, status) }
+                        val job = async { execute(byName[call.name], call, status, session) }
                         val watcher = skip?.let { flag -> launch { flag.first { it }; job.cancel() } }
                         (try { job.await() } catch (e: CancellationException) { if (skip?.value == true) skipped else throw e })
                             .also { watcher?.cancel() }
@@ -173,13 +198,19 @@ class ToolLoop(private val api: Provider, private val maxRounds: Int = 12,
         }
     }
 
-    private suspend fun execute(tool: ChatTool?, call: ToolCall, status: (String) -> Unit): ToolOutput {
+    internal suspend fun execute(tool: ChatTool?, call: ToolCall, status: (String) -> Unit, session: ToolSession): ToolOutput {
         if (tool == null) return ToolOutput(toolError("Unknown tool ${call.name}"))
         val args = runCatching { wireJson.parseToJsonElement(call.arguments.ifBlank { "{}" }).jsonObject }.getOrNull()
             ?: return ToolOutput(toolError("Arguments are not a JSON object"))
-        status(tool.status(args))
         return try {
-            withTimeoutOrNull(tool.timeoutMs) { tool.run(args) } ?: ToolOutput(toolError("${tool.name} timed out"))
+            session.invoke(tool, call, args) {
+                status(tool.status(args))
+                try {
+                    withTimeoutOrNull(tool.timeoutMs) { tool.run(args) } ?: ToolOutput(toolError("${tool.name} timed out"))
+                } catch (e: ToolRefusal) {
+                    ToolOutput(toolError(e.message.orEmpty()))
+                }
+            }
         } catch (e: CancellationException) { throw e }
         catch (e: ToolRefusal) { ToolOutput(toolError(e.message.orEmpty())) }
         catch (e: IOException) {

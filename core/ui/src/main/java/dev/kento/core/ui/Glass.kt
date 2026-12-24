@@ -24,6 +24,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
+import androidx.core.content.edit
 
 /**
  * The optional "liquid glass" look: panels turn into frosted, softly lit glass over a black backdrop with slow
@@ -41,7 +42,7 @@ object Appearance {
     }
 
     fun setGlass(context: Context, on: Boolean) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(GLASS, on).apply()
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putBoolean(GLASS, on) }
         glass = on
     }
 }
@@ -77,7 +78,7 @@ fun Modifier.lightGlass(shape: Shape): Modifier = clip(shape).background(LightFi
 @Composable
 fun Modifier.surface(shape: Shape, color: Color, outline: Boolean = false, tint: Color? = null): Modifier =
     if (LocalGlass.current) glass(shape, tint)
-    else clip(shape).background(color).then(if (outline) Modifier.border(1.dp, Line.copy(alpha = .45f), shape) else Modifier)
+    else clip(shape).background(color).then(if (outline) Modifier.border(1.dp, Color.White.copy(alpha = .12f), shape) else Modifier)
 
 /** The background of a whole screen: plain [color] in the OLED theme, the lit backdrop in the glass one. */
 @Composable

@@ -3,16 +3,19 @@ package dev.kento.data.memory
 import android.content.Context
 import androidx.work.*
 import dev.kento.data.db.KentoDb
+import dev.kento.data.db.BillingScope
 import dev.kento.data.net.*
 import dev.kento.data.settings.SettingsStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 
 class MemoryWorker(ctx: Context, params: WorkerParameters): CoroutineWorker(ctx, params) {
     override suspend fun doWork(): Result {
         val store = SettingsStore(applicationContext)
-        val dao = KentoDb.open(applicationContext).memory()
+        val database = KentoDb.open(applicationContext)
+        val dao = database.memory()
         val analysis = MemoryAnalysis(dao, (applicationContext as? ProviderHost)?.api ?: Provider())
         return try {
             // Replies that finish while this run works are not lost: a new schedule is dropped while this unique work
@@ -26,8 +29,13 @@ class MemoryWorker(ctx: Context, params: WorkerParameters): CoroutineWorker(ctx,
                     if (!analysing.add(chat)) continue
                     try {
                         while (!isStopped && store.profiles.first().let { book ->
-                            book.memory.enabled && book.memory.background && book.active.background().isNotBlank() &&
-                                analysis.process(chat, book.active)
+                            val row = database.chats().conversation(chat)
+                            val profile = book.backgroundSettings()
+                            row != null && MemoryPolicy(book).allowed(row) &&
+                                book.memory.background && profile.model.isNotBlank() &&
+                                withContext(BillingScope(chat, category = "facts")) {
+                                    analysis.process(chat, profile.copy(memoryModel = profile.model, backgroundConnection = null))
+                                }
                         }) progressed = true // Settings are read again between committed batches.
                     } finally { analysing.remove(chat) }
                 }

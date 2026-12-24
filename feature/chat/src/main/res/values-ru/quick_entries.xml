@@ -1,0 +1,7 @@
+<resources>
+    <string name="kento_new_chat">Новый чат</string>
+    <string name="kento_voice">Голос</string>
+    <string name="kento_voice_mode">Голосовой режим</string>
+    <string name="kento_camera">Камера</string>
+    <string name="kento_widget">Быстрый доступ к Kento</string>
+</resources>

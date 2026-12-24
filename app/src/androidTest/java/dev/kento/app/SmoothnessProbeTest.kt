@@ -1,6 +1,9 @@
 package dev.kento.app
 
 import android.util.Log
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
@@ -63,6 +66,27 @@ class SmoothnessProbeTest {
 
     private fun reset() { shell("dumpsys gfxinfo ${app.packageName} reset") }
 
+    /** A shell swipe doesn't advance Compose's test clock. Split the drag into input frames and wait
+     * for Android to actually draw them instead of counting one coalesced frame as a benchmark. */
+    private fun dragList(downward: Boolean, verify: Boolean = false) {
+        val list = ui.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex))
+        val axis = list.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
+        val start = ui.runOnIdle { axis.value() }
+        val from = if (downward) .26f else .74f
+        val by = if (downward) .48f else -.48f
+        list.performTouchInput { down(Offset(center.x, height * from)) }
+        repeat(9) { i ->
+            list.performTouchInput { moveTo(Offset(center.x, height * (from + by * (i + 1) / 9f)), 20L) }
+            ui.mainClock.advanceTimeByFrame()
+            val drawn = java.util.concurrent.CountDownLatch(1)
+            ui.runOnUiThread { ui.activity.window.decorView.postOnAnimation { drawn.countDown() } }
+            check(drawn.await(4, TimeUnit.SECONDS)) { "No Android frame during drag" }
+        }
+        list.performTouchInput { advanceEventTime(120L); up() }
+        ui.waitForIdle()
+        if (verify) check(ui.runOnIdle { axis.value() } != start) { "Message list did not scroll" }
+    }
+
     /** The frame statistics since [reset], saved as `shots/perf-[name].txt`; the summary lines go to the log. */
     private fun record(name: String) {
         val dump = shell("dumpsys gfxinfo ${app.packageName}")
@@ -98,6 +122,29 @@ class SmoothnessProbeTest {
     private fun sse(vararg events: String) = events.joinToString("") { "data: $it\n\n" } + "data: [DONE]\n\n"
     private fun piece(field: String, text: String) = """{"choices":[{"delta":{"$field":${JsonPrimitive(text)}}}]}"""
 
+    @Test fun scrollFiveCachedDiagrams() {
+        val chat = "perf-mermaid-" + java.util.UUID.randomUUID()
+        chats += chat
+        val source = (1..5).joinToString("\n\n") { n ->
+            "### Этап $n\n\n```mermaid\nflowchart TD\nA[Start $n] --> B{Ready?}\nB -->|Yes| C[Done]\nB -->|No| A\n```"
+        }
+        runBlocking {
+            val reply = app.db.start(chat, "Пять диаграмм", "kento-chat")
+            app.db.checkpoint(reply, source, "", "done")
+        }
+        ui.runOnIdle { vm.select(chat) }
+        ui.waitUntil(90_000) { ui.onAllNodesWithContentDescription("Открыть диаграмму", useUnmergedTree = true)
+            .fetchSemanticsNodes().size == 5 }
+        ui.waitForIdle()
+        reset()
+        repeat(6) { n ->
+            repeat(2) { dragList(downward = true, verify = n == 0 && it == 0) }
+            repeat(2) { dragList(downward = false, verify = n == 0 && it == 0) }
+        }
+        ui.waitForIdle()
+        record("diagrams")
+    }
+
     @Test fun scrollingStreamingAndTheDrawerStaySmooth() {
         // 1. A long chat: 40 exchanges, each answer about 2 KB of Markdown with a list, a table and code.
         val chat = "perf-" + java.util.UUID.randomUUID()
@@ -111,13 +158,9 @@ class SmoothnessProbeTest {
         ui.runOnIdle { vm.select(chat) }
         ui.waitUntil(10000) { ui.onAllNodesWithText("Разбор варианта 39").fetchSemanticsNodes().isNotEmpty() }
         ui.waitForIdle()
-        val metrics = app.resources.displayMetrics
-        val x = metrics.widthPixels / 2
-        val top = metrics.heightPixels / 4
-        val bottom = metrics.heightPixels * 3 / 4
         reset()
-        repeat(12) { shell("input swipe $x $top $x $bottom 180") }
-        repeat(12) { shell("input swipe $x $bottom $x $top 180") }
+        repeat(12) { dragList(downward = true, verify = it == 0) }
+        repeat(12) { dragList(downward = false, verify = it == 0) }
         ui.waitForIdle()
         record("scroll")
 
@@ -137,12 +180,13 @@ class SmoothnessProbeTest {
         ui.waitForIdle()
         record("stream")
 
-        // 3. The history drawer, opened by its button and closed by the scrim, five times.
+        // 3. Open and close using the drawer's actual semantic controls, five times.
         reset()
         repeat(5) {
             ui.onNodeWithContentDescription("История чатов").performClick()
-            ui.waitForIdle()
-            shell("input tap ${metrics.widthPixels - 20} $bottom")
+            ui.waitUntil(10_000) { ui.onAllNodesWithText("Главная").fetchSemanticsNodes().isNotEmpty() }
+            ui.onNodeWithText("Главная").performClick()
+            ui.waitUntil(10_000) { ui.onAllNodesWithContentDescription("История чатов").fetchSemanticsNodes().isNotEmpty() }
             ui.waitForIdle()
         }
         record("drawer")

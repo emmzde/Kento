@@ -17,8 +17,11 @@ import java.time.format.DateTimeFormatter
  */
 object Journal {
     private const val LIMIT = 256 * 1024
+    private const val TRACE_LINES = 24
     private val stamp = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
     @Volatile private var file: File? = null
+    @Volatile private var privateValues = emptyList<String>()
+    fun protect(values: List<String>) { privateValues = values.filter { it.isNotBlank() }.distinct().sortedByDescending { it.length } }
 
     fun init(context: Context) {
         val dir = File(context.filesDir, "logs").apply { mkdirs() }
@@ -35,8 +38,7 @@ object Journal {
         val line = buildString {
             append(LocalDateTime.now().format(stamp)).append(" [").append(area).append("] ").append(mask(message))
             if (error != null) {
-                append("\n").append(mask(StringWriter().also { error.printStackTrace(PrintWriter(it)) }.toString().lineSequence()
-                    .take(24).joinToString("\n")))
+                append("\n").append(mask(shortTrace(error)))
             }
             append("\n")
         }
@@ -48,9 +50,20 @@ object Journal {
         }
     }
 
-    fun read(): String = synchronized(this) { file?.takeIf { it.isFile }?.readText().orEmpty() }
+    /** The top of the trace, then each cause with where it was thrown: a wrapped error explains nothing without them. */
+    internal fun shortTrace(error: Throwable): String {
+        val lines = StringWriter().also { error.printStackTrace(PrintWriter(it)) }.toString().lines()
+        val causes = lines.indices.filter { it >= TRACE_LINES && lines[it].startsWith("Caused by:") }.takeLast(3)
+            .flatMap { it..minOf(it + 4, lines.lastIndex) }
+        return (lines.take(TRACE_LINES) + causes.distinct().map(lines::get)).joinToString("\n")
+    }
+
+    fun read(): String = synchronized(this) { mask(file?.takeIf { it.isFile }?.readText().orEmpty()) }
     fun clear() = synchronized(this) { file?.delete(); Unit }
 
     private val secret = Regex("(?i)(bearer\\s+|sk-|key[=:]\\s*)[A-Za-z0-9._\\-]{8,}")
-    fun mask(text: String) = secret.replace(text) { it.groupValues[1] + tr("[скрыто]") }
+    fun mask(text: String): String {
+        val clean = privateValues.fold(text) { value, credential -> value.replace(credential, "•••") }
+        return secret.replace(clean) { it.groupValues[1] + tr("[скрыто]") }
+    }
 }
