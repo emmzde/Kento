@@ -112,7 +112,15 @@ class ChatPullBoundaryTest {
             val bodyY = answer.center.y.roundToInt() - top - stripHeight / 2
             val bodyX = (width * .04f).roundToInt()
             check(bodyY - travel >= stripHeight)
-            val rest = capture("rest")
+            // On a slow renderer the launch window can still cover the app: wait until the answer is on the screen.
+            var rest = capture("rest")
+            val opened = android.os.SystemClock.elapsedRealtime()
+            while (ink(rest, bodyY, bodyX) <= ink(rest, bodyY - travel, bodyX) + columns &&
+                android.os.SystemClock.elapsedRealtime() < opened + 20_000) {
+                rest.recycle()
+                rest = capture("rest")
+            }
+            val drawnAfter = android.os.SystemClock.elapsedRealtime() - opened
             val quiet = ink(rest, 0)
             val expectedOverlap = ink(rest, travel)
             val bodyRest = ink(rest, bodyY, bodyX)
@@ -147,7 +155,7 @@ class ChatPullBoundaryTest {
             } finally { root.performTouchInput { up() } }
             ui.waitUntil(10_000) { vm.activeId.value != chat }
             val report = "header before=$quiet, held=$overlap, marker=$expectedOverlap; " +
-                "answer before=$bodyRest shiftedBefore=$bodyBaseline held=$original shiftedHeld=$shifted, travel=$travel"
+                "answer before=$bodyRest shiftedBefore=$bodyBaseline held=$original shiftedHeld=$shifted, travel=$travel, drawn after $drawnAfter ms"
             android.util.Log.i("KentoPullQA", report)
             instrument.sendStatus(2, android.os.Bundle().apply { putString("stream", "KentoPullQA: $report") })
             assertTrue("The held frame never displayed the pull: $report",
